@@ -2,9 +2,9 @@ import SwiftUI
 
 enum NovaMetrics {
     static let minTouchTarget: CGFloat = 44
-    static let toolbarHeight: CGFloat = 52
-    static let addressBarHeight: CGFloat = 36
-    static let cardCornerRadius: CGFloat = 14
+    static let toolbarHeight: CGFloat = 56
+    static let addressBarHeight: CGFloat = 40
+    static let cardCornerRadius: CGFloat = 16
     static let smallCornerRadius: CGFloat = 10
     static let cardSpacing: CGFloat = 14
 }
@@ -45,12 +45,12 @@ struct NovaPalette {
 
         if colorScheme == .dark {
             return NovaPalette(
-                chromeBackground: Color(hex: "#1C1C1E"),
+                chromeBackground: Color(hex: "#1B1B1E"),
                 canvasBackground: Color(hex: "#111113"),
                 elevatedSurface: Color(hex: "#2C2C2E"),
-                addressBarBackground: Color(hex: "#2C2C2F"),
+                addressBarBackground: Color(hex: "#2A2A2E"),
                 subtleFill: Color(hex: "#242426"),
-                border: Color(hex: "#38383A"),
+                border: Color(hex: "#303034"),
                 primaryText: Color(hex: "#FFFFFF"),
                 secondaryText: Color(hex: "#98989F"),
                 accent: Color(hex: "#0A84FF"),
@@ -61,12 +61,12 @@ struct NovaPalette {
             )
         } else {
             return NovaPalette(
-                chromeBackground: Color(hex: "#F2F2F7"),
+                chromeBackground: Color(hex: "#F7F7FA"),
                 canvasBackground: Color(hex: "#FFFFFF"),
                 elevatedSurface: Color(hex: "#FFFFFF"),
-                addressBarBackground: Color(hex: "#E3E3E8"),
+                addressBarBackground: Color(hex: "#ECECF1"),
                 subtleFill: Color(hex: "#EFEFF4"),
-                border: Color(hex: "#D1D1D6"),
+                border: Color(hex: "#DCDCE2"),
                 primaryText: Color(hex: "#1C1C1E"),
                 secondaryText: Color(hex: "#6E6E73"),
                 accent: Color(hex: "#007AFF"),
@@ -103,55 +103,74 @@ extension Color {
     }
 }
 
-struct NovaStarShape: Shape {
+/// Main sail of the Vela mark (curved triangle).
+struct VelaSailShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let outer = min(rect.width, rect.height) * 0.48
-        let inner = outer * 0.28
+        let w = rect.width, h = rect.height
         var path = Path()
-        for i in 0..<8 {
-            let angle = (Double(i) * .pi / 4.0) - (.pi / 2.0)
-            let radius = (i % 2 == 0) ? outer : inner
-            let point = CGPoint(
-                x: center.x + CGFloat(cos(angle)) * radius,
-                y: center.y + CGFloat(sin(angle)) * radius
-            )
-            if i == 0 {
-                path.move(to: point)
-            } else {
-                path.addLine(to: point)
-            }
-        }
+        path.move(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.04))
+        path.addCurve(
+            to: CGPoint(x: rect.minX + w * 0.98, y: rect.minY + h * 0.96),
+            control1: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * 0.26),
+            control2: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.52)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.96))
         path.closeSubpath()
         return path
     }
 }
 
-struct NovaEmblemView: View {
+/// Small companion sail.
+struct VelaJibShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.24))
+        path.addCurve(
+            to: CGPoint(x: rect.minX + w * 0.02, y: rect.minY + h * 0.96),
+            control1: CGPoint(x: rect.minX + w * 0.78, y: rect.minY + h * 0.46),
+            control2: CGPoint(x: rect.minX + w * 0.16, y: rect.minY + h * 0.70)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.96))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// The Vela mark: two white sails on a blue-violet gradient. Static shapes only (cheap to render).
+struct VelaEmblemView: View {
     var size: CGFloat = 44
     var accent: Color
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [Color(hex: "#1C1C1E"), Color(hex: "#0A84FF").opacity(0.65)],
+                        colors: [Color(hex: "#4A8DFF"), Color(hex: "#5846EB")],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
                 .frame(width: size, height: size)
 
-            NovaStarShape()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white, accent],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: size * 0.72, height: size * 0.72)
+            ZStack {
+                VelaJibShape()
+                    .fill(Color.white.opacity(0.68))
+                    .frame(width: size * 0.19, height: size * 0.42)
+                    .offset(x: -size * 0.2, y: -size * 0.03)
+                VelaSailShape()
+                    .fill(Color.white)
+                    .frame(width: size * 0.40, height: size * 0.55)
+                    .offset(x: size * 0.07, y: -size * 0.04)
+                RoundedRectangle(cornerRadius: size * 0.017, style: .continuous)
+                    .fill(Color.white.opacity(0.92))
+                    .frame(width: size * 0.58, height: size * 0.033)
+                    .offset(x: 0, y: size * 0.30)
+            }
         }
+        .shadow(color: Color.black.opacity(0.12), radius: size * 0.12, x: 0, y: size * 0.05)
     }
 }
+
+typealias NovaEmblemView = VelaEmblemView

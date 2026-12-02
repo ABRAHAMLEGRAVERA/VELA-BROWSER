@@ -310,11 +310,17 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         guard let downloadID = taskToDownloadID[taskID],
               let batch = batches[downloadID],
               !batch.isStopped,
-              let ctx = batch.taskContexts[taskID] else {
+              let ctx = batch.taskContexts[taskID],
+              batch.segments.indices.contains(ctx.segmentIndex) else {
             return
         }
 
-        ctx.fileHandle?.write(data)
+        do {
+            try ctx.fileHandle?.write(contentsOf: data)
+        } catch {
+            failBatch(batch, message: error.localizedDescription)
+            return
+        }
         ctx.downloadedBytes += Int64(data.count)
         batch.segments[ctx.segmentIndex].downloadedBytes = ctx.downloadedBytes
 
@@ -328,6 +334,25 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
             batch.lastReportedBytes = totalRec
             onProgress?(downloadID, batch.segments, totalRec, batch.totalBytes, speed)
         }
+    }
+
+    private func failBatch(_ batch: SegmentedBatchState, message: String) {
+        guard !batch.isStopped else { return }
+        batch.isStopped = true
+        for (otherID, otherTask) in batch.activeTasks {
+            otherTask.cancel()
+            taskToDownloadID.removeValue(forKey: otherID)
+        }
+        for (_, otherCtx) in batch.taskContexts {
+            try? otherCtx.fileHandle?.synchronize()
+            try? otherCtx.fileHandle?.close()
+            otherCtx.fileHandle = nil
+        }
+        batch.activeTasks.removeAll()
+        batch.taskContexts.removeAll()
+        let snapshot = batch.segments
+        batches.removeValue(forKey: batch.downloadID)
+        onFailed?(batch.downloadID, snapshot, message)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -368,8 +393,10 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
             return
         }
 
-        batch.segments[ctx.segmentIndex].isCompleted = true
-        batch.segments[ctx.segmentIndex].downloadedBytes = ctx.downloadedBytes
+        if batch.segments.indices.contains(ctx.segmentIndex) {
+            batch.segments[ctx.segmentIndex].isCompleted = true
+            batch.segments[ctx.segmentIndex].downloadedBytes = ctx.downloadedBytes
+        }
 
         if batch.segments.allSatisfy({ $0.isCompleted }) {
             finalizeBatch(batch)
@@ -401,7 +428,7 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
                     while true {
                         let chunk = inHandle.readData(ofLength: 262_144)
                         if chunk.isEmpty { break }
-                        outHandle.write(chunk)
+                        try outHandle.write(contentsOf: chunk)
                     }
                 }
                 try outHandle.synchronize()
@@ -491,7 +518,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard backgroundTaskID == .invalid else { return }
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NOVADownloads") { [weak self] in
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "VelaDownloads") { [weak self] in
             Task { @MainActor in
                 // Pause active multi-thread segmented jobs cleanly on 30s expiration so partial segments remain resumable
                 if let self = self {
@@ -645,6 +672,30 @@ final class DownloadManager: NSObject, ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    static func availableDiskSpaceBytes(at url: URL? = nil) -> Int64? {
+        let targetURL = url ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        guard let values = try? targetURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else {
+            return nil
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
+    }
+
+    func hasSufficientDiskSpace(forExpectedBytes expectedBytes: Int64) -> Bool {
+        guard expectedBytes > 0,
+              let available = Self.availableDiskSpaceBytes(at: downloadsDirectory) else {
+            return true
+        }
+        let safetyBuffer: Int64 = 10 * 1024 * 1024
+        return available >= expectedBytes + safetyBuffer
+    }
+
     // MARK: - WKDownload Integration
 
     func attachWKDownload(_ download: WKDownload, initialURL: URL?, webView: WKWebView? = nil) {
@@ -713,6 +764,19 @@ final class DownloadManager: NSObject, ObservableObject {
                 savePersistedDownloads()
                 return
             }
+            guard hasSufficientDiskSpace(forExpectedBytes: expectedSize) else {
+                let id = UUID()
+                let item = DownloadItem(
+                    id: id,
+                    filename: sanitizeFilename(rawName),
+                    sourceURLString: sourceURL,
+                    totalBytes: expectedSize,
+                    state: .failed("Espacio insuficiente en el iPad para guardar este archivo.")
+                )
+                items.insert(item, at: 0)
+                savePersistedDownloads()
+                return
+            }
 
             let id = UUID()
             let cleanName = sanitizeFilename(rawName)
@@ -743,7 +807,12 @@ final class DownloadManager: NSObject, ObservableObject {
                 failBlobWriter(token: token, message: "El archivo blob supera el límite de 150 MB")
                 return
             }
-            writer.fileHandle.write(data)
+            do {
+                try writer.fileHandle.write(contentsOf: data)
+            } catch {
+                failBlobWriter(token: token, message: error.localizedDescription)
+                return
+            }
             writer.writtenBytes += Int64(data.count)
             if let idx = items.firstIndex(where: { $0.id == writer.downloadID }) {
                 items[idx].receivedBytes = writer.writtenBytes
@@ -852,6 +921,12 @@ final class DownloadManager: NSObject, ObservableObject {
 
             if probe.totalBytes > 0 {
                 self.items[idx].totalBytes = probe.totalBytes
+                guard self.hasSufficientDiskSpace(forExpectedBytes: probe.totalBytes) else {
+                    self.items[idx].state = .failed("Espacio insuficiente en el iPad para esta descarga.")
+                    self.items[idx].speedBytesPerSecond = 0
+                    self.savePersistedDownloads()
+                    return
+                }
             }
 
             if probe.acceptsRanges && probe.totalBytes >= Self.minBytesForSegmentation {

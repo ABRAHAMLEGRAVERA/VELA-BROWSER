@@ -12,6 +12,7 @@
 		EF0C1B19C006FAC65F49F15B /* AdBlockModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58C26906D75DD6601B352D58 /* AdBlockModels.swift */; };
 		C8735D801B0428A62A718906 /* URLResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */; };
 		A1B2C3D4E5F60718293A4B02 /* BrowserIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */; };
+		A1B2C3D4E5F60718293A4B06 /* AppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */; };
 		D1779525D24B0B9811556084 /* FilterListParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */; };
 		F5ADB4772B76EABC1F3F944C /* AdBlockerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */; };
 		B1C2D3E4F5A678901234AB02 /* PageTranslatorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */; };
@@ -19,6 +20,7 @@
 		BB700ADF0307B493FFFD59B2 /* PrivacyDataManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06CE29C6DECFF6BF517661B9 /* PrivacyDataManager.swift */; };
 		1F8A2C4D6E90B1A3C5D7E8F9 /* DownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E7B3D5F8A01C2B4D6E8F0A1 /* DownloadManager.swift */; };
 		B1C2D3E4F5A678901234AB04 /* PasswordStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A678901234AB03 /* PasswordStore.swift */; };
+		D1A9051C0001000000000002 /* NovaDiagnosticsLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A9051C0001000000000001 /* NovaDiagnosticsLogger.swift */; };
 		0B1C8FA7ABD7FF9268D6F151 /* WebViewPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29C841D2109242E7E7A082DE /* WebViewPool.swift */; };
 		B49DC7B201F464BD79821621 /* WebViewRepresentable.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4BE08A5DED25259FEDFA6B5 /* WebViewRepresentable.swift */; };
 		A1B2C3D4E5F60718293A4B04 /* TabSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B03 /* TabSnapshotStore.swift */; };
@@ -44,6 +46,7 @@
 		4D21956D5C418E0F9AFDF4FD /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 142EBCBE383285EC3F67817B /* AVFoundation.framework */; };
 		E8C19CE1CA96AD6BD8CE74C2 /* CryptoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1223AD3885C5296BEE0F168F /* CryptoKit.framework */; };
 		B1C2D3E4F5A678901234AB08 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A678901234AB07 /* Security.framework */; };
+		D1A9051C0001000000000004 /* MetricKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D1A9051C0001000000000003 /* MetricKit.framework */; };
 		10A4713001890D80477F63A7 /* default_blocklist.json in Resources */ = {isa = PBXBuildFile; fileRef = 503117139766AB1F577D3A74 /* default_blocklist.json */; };
 		AE2967CE94F57F95E0A11CB4 /* ad_domains.txt in Resources */ = {isa = PBXBuildFile; fileRef = 8497C059036BBEA9D05E90A0 /* ad_domains.txt */; };
 		3E727A0BB0297449CD66982B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4416B281744E93835DB4A246 /* Assets.xcassets */; };
@@ -69,6 +72,7 @@
 		58C26906D75DD6601B352D58 /* AdBlockModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AdBlockModels.swift; path = NOVABrowser/Models/AdBlockModels.swift; sourceTree = SOURCE_ROOT; };
 		B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = URLResolver.swift; path = NOVABrowser/Core/URLResolver.swift; sourceTree = SOURCE_ROOT; };
 		A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BrowserIdentity.swift; path = NOVABrowser/Core/BrowserIdentity.swift; sourceTree = SOURCE_ROOT; };
+		A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppIdentity.swift; path = NOVABrowser/Core/AppIdentity.swift; sourceTree = SOURCE_ROOT; };
 		CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FilterListParser.swift; path = NOVABrowser/Core/FilterListParser.swift; sourceTree = SOURCE_ROOT; };
 		C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AdBlockerEngine.swift; path = NOVABrowser/Core/AdBlockerEngine.swift; sourceTree = SOURCE_ROOT; };
 		B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PageTranslatorService.swift; path = NOVABrowser/Core/PageTranslatorService.swift; sourceTree = SOURCE_ROOT; };
@@ -76,6 +80,7 @@
 		06CE29C6DECFF6BF517661B9 /* PrivacyDataManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PrivacyDataManager.swift; path = NOVABrowser/Storage/PrivacyDataManager.swift; sourceTree = SOURCE_ROOT; };
 		2E7B3D5F8A01C2B4D6E8F0A1 /* DownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DownloadManager.swift; path = NOVABrowser/Storage/DownloadManager.swift; sourceTree = SOURCE_ROOT; };
 		B1C2D3E4F5A678901234AB03 /* PasswordStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PasswordStore.swift; path = NOVABrowser/Storage/PasswordStore.swift; sourceTree = SOURCE_ROOT; };
+		D1A9051C0001000000000001 /* NovaDiagnosticsLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NovaDiagnosticsLogger.swift; path = NOVABrowser/Storage/NovaDiagnosticsLogger.swift; sourceTree = SOURCE_ROOT; };
 		29C841D2109242E7E7A082DE /* WebViewPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WebViewPool.swift; path = NOVABrowser/WebKit/WebViewPool.swift; sourceTree = SOURCE_ROOT; };
 		A4BE08A5DED25259FEDFA6B5 /* WebViewRepresentable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WebViewRepresentable.swift; path = NOVABrowser/WebKit/WebViewRepresentable.swift; sourceTree = SOURCE_ROOT; };
 		A1B2C3D4E5F60718293A4B03 /* TabSnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TabSnapshotStore.swift; path = NOVABrowser/WebKit/TabSnapshotStore.swift; sourceTree = SOURCE_ROOT; };
@@ -101,6 +106,7 @@
 		142EBCBE383285EC3F67817B /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		1223AD3885C5296BEE0F168F /* CryptoKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CryptoKit.framework; path = System/Library/Frameworks/CryptoKit.framework; sourceTree = SDKROOT; };
 		B1C2D3E4F5A678901234AB07 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		D1A9051C0001000000000003 /* MetricKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetricKit.framework; path = System/Library/Frameworks/MetricKit.framework; sourceTree = SDKROOT; };
 		BAE8A8E7F35916FDB437D999 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = NOVABrowser/Info.plist; sourceTree = SOURCE_ROOT; };
 		503117139766AB1F577D3A74 /* default_blocklist.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = default_blocklist.json; path = NOVABrowser/Resources/default_blocklist.json; sourceTree = SOURCE_ROOT; };
 		8497C059036BBEA9D05E90A0 /* ad_domains.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = ad_domains.txt; path = NOVABrowser/Resources/ad_domains.txt; sourceTree = SOURCE_ROOT; };
@@ -119,6 +125,7 @@
 				4D21956D5C418E0F9AFDF4FD /* AVFoundation.framework in Frameworks */,
 				E8C19CE1CA96AD6BD8CE74C2 /* CryptoKit.framework in Frameworks */,
 				B1C2D3E4F5A678901234AB08 /* Security.framework in Frameworks */,
+				D1A9051C0001000000000004 /* MetricKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -183,6 +190,7 @@
 			children = (
 				B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */,
 				A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */,
+				A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */,
 				CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */,
 				C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */,
 				B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */,
@@ -197,6 +205,7 @@
 				06CE29C6DECFF6BF517661B9 /* PrivacyDataManager.swift */,
 				2E7B3D5F8A01C2B4D6E8F0A1 /* DownloadManager.swift */,
 				B1C2D3E4F5A678901234AB03 /* PasswordStore.swift */,
+				D1A9051C0001000000000001 /* NovaDiagnosticsLogger.swift */,
 			);
 			name = Storage;
 			sourceTree = "<group>";
@@ -322,6 +331,7 @@
 				142EBCBE383285EC3F67817B /* AVFoundation.framework */,
 				1223AD3885C5296BEE0F168F /* CryptoKit.framework */,
 				B1C2D3E4F5A678901234AB07 /* Security.framework */,
+				D1A9051C0001000000000003 /* MetricKit.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -444,6 +454,7 @@
 				EF0C1B19C006FAC65F49F15B /* AdBlockModels.swift in Sources */,
 				C8735D801B0428A62A718906 /* URLResolver.swift in Sources */,
 				A1B2C3D4E5F60718293A4B02 /* BrowserIdentity.swift in Sources */,
+				A1B2C3D4E5F60718293A4B06 /* AppIdentity.swift in Sources */,
 				D1779525D24B0B9811556084 /* FilterListParser.swift in Sources */,
 				F5ADB4772B76EABC1F3F944C /* AdBlockerEngine.swift in Sources */,
 				B1C2D3E4F5A678901234AB02 /* PageTranslatorService.swift in Sources */,
@@ -451,6 +462,7 @@
 				BB700ADF0307B493FFFD59B2 /* PrivacyDataManager.swift in Sources */,
 				1F8A2C4D6E90B1A3C5D7E8F9 /* DownloadManager.swift in Sources */,
 				B1C2D3E4F5A678901234AB04 /* PasswordStore.swift in Sources */,
+				D1A9051C0001000000000002 /* NovaDiagnosticsLogger.swift in Sources */,
 				0B1C8FA7ABD7FF9268D6F151 /* WebViewPool.swift in Sources */,
 				B49DC7B201F464BD79821621 /* WebViewRepresentable.swift in Sources */,
 				A1B2C3D4E5F60718293A4B04 /* TabSnapshotStore.swift in Sources */,
@@ -550,7 +562,7 @@
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 60;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NOVABrowser/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -558,7 +570,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.novabrowser.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -574,7 +586,7 @@
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 60;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NOVABrowser/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -582,7 +594,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.novabrowser.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

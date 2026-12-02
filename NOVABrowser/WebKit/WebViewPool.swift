@@ -25,6 +25,7 @@ final class WebTabRuntime {
     let coordinator: WebViewCoordinator
     var lastUsedAt: Date
     var hasLoadedInitialURL: Bool = false
+    var didRestoreInteractionState: Bool = false
 
     init(
         tabID: UUID,
@@ -54,9 +55,12 @@ final class WebTabRuntime {
 @MainActor
 final class WebViewPool {
     static let maxLiveWebViewsForiPadAir2 = 4
+    private static let maxInMemoryInteractionStates = 12
+    private static let standaloneDarkScriptMarker = "/* __NOVA_STANDALONE_DARK_SCRIPT__ */"
 
     private var runtimes: [UUID: WebTabRuntime] = [:]
     private var inMemoryInteractionStates: [UUID: Any] = [:]
+    private var inMemoryStateOrder: [UUID] = []
     private var lastActiveTabID: UUID?
     private let sharedNormalProcessPool = WKProcessPool()
     private var incognitoDataStore: WKWebsiteDataStore = .nonPersistent()
@@ -78,6 +82,13 @@ final class WebViewPool {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
+                NovaDiagnosticsLogger.shared.recordBreadcrumb(
+                    action: "memoria",
+                    rawURL: nil,
+                    isIncognito: false,
+                    liveWebViewCount: self.runtimes.count,
+                    details: "didReceiveMemoryWarningNotification -> evict background tabs"
+                )
                 // Never destroy the active tab on low memory; save and evict only background tabs
                 self.evictBackgroundWebViews(keepingActiveID: self.lastActiveTabID)
             }
@@ -88,6 +99,10 @@ final class WebViewPool {
         if let observer = memoryWarningObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    var liveWebViewsCount: Int {
+        runtimes.count
     }
 
     func runtime(for tabID: UUID) -> WebTabRuntime? {
@@ -109,10 +124,8 @@ final class WebViewPool {
     func getOrCreateRuntime(
         for tab: BrowserTab,
         adBlockerRuleList: WKContentRuleList?,
-        adBlockerEnabled: Bool,
+        settings: BrowserSettings,
         isWhitelisted: Bool,
-        forceDarkWebPages: Bool,
-        videoPerformanceMode: Bool,
         coordinatorFactory: (UUID) -> WebViewCoordinator
     ) -> WebTabRuntime {
         lastActiveTabID = tab.id
@@ -139,7 +152,8 @@ final class WebViewPool {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // Allow async JS-initiated OAuth popups (ChatGPT, YouTube, etc.); createWebViewWith restricts script popups.
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         if #available(iOS 15.4, *) {
             config.preferences.isElementFullscreenEnabled = true
         }
@@ -157,13 +171,18 @@ final class WebViewPool {
         userContent.add(weakHandler, name: "novaVideo")
         userContent.add(weakHandler, name: "novaPageEvent")
         userContent.add(weakHandler, name: "novaBlobDownload")
-        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
-        userContent.addUserScript(Self.makeShieldAndVideoEndScript(
-            forceDarkWebPages: forceDarkWebPages,
-            videoPerformanceMode: videoPerformanceMode
+        userContent.add(weakHandler, name: "novaJSError")
+        userContent.addUserScript(Self.makeJSErrorMonitorScript())
+        userContent.addUserScript(Self.makeCompatPolyfillScript())
+        if settings.adBlockerEnabled && settings.enableYouTubeScripts {
+            userContent.addUserScript(Self.makeYouTubeAdPruneScript())
+        }
+        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
+            enableBlobDownloadCapture: settings.enableBlobDownloadCapture
         ))
+        userContent.addUserScript(Self.makeShieldAndVideoEndScript(settings: settings))
 
-        if adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
+        if settings.adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
             userContent.add(ruleList)
         }
         config.userContentController = userContent
@@ -193,6 +212,9 @@ final class WebViewPool {
             webView.interactionState = savedState
             if webView.url != nil || webView.backForwardList.currentItem != nil {
                 runtime.hasLoadedInitialURL = true
+                runtime.didRestoreInteractionState = true
+            } else {
+                discardSavedInteractionState(for: tab.id)
             }
         }
 
@@ -205,19 +227,61 @@ final class WebViewPool {
         for (_, runtime) in runtimes {
             let controller = runtime.webView.configuration.userContentController
             let currentScripts = controller.userScripts
-            let kept = currentScripts.filter { !$0.source.contains("window.__novaDarkScript") }
+            let kept = currentScripts.filter { !$0.source.contains(Self.standaloneDarkScriptMarker) }
             controller.removeAllUserScripts()
             for script in kept {
                 controller.addUserScript(script)
             }
             controller.addUserScript(
                 WKUserScript(
-                    source: "window.__novaDarkScript = true; \(js)",
+                    source: "\(Self.standaloneDarkScriptMarker)\n\(js)",
                     injectionTime: .atDocumentEnd,
                     forMainFrameOnly: false
                 )
             )
             runtime.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func updateScriptFeatureFlags(_ settings: BrowserSettings) {
+        let ytFlag = settings.enableYouTubeScripts ? "true" : "false"
+        let dynFlag = settings.enableDynamicTranslator ? "true" : "false"
+        let blobFlag = settings.enableBlobDownloadCapture ? "true" : "false"
+        let pwdFlag = settings.enablePasswordAutofill ? "true" : "false"
+        let adFlag = settings.adBlockerEnabled ? "true" : "false"
+
+        let runtimeUpdateJS = """
+        (function() {
+            window.__novaFlags = {
+                youtubeScripts: \(ytFlag),
+                dynamicTranslator: \(dynFlag),
+                blobCapture: \(blobFlag),
+                passwordAutofill: \(pwdFlag),
+                adBlocker: \(adFlag)
+            };
+            if (!\(ytFlag) && window.__novaYTInterval) {
+                clearInterval(window.__novaYTInterval);
+                window.__novaYTInterval = null;
+            }
+            if (!\(dynFlag) && typeof window.__novaEnableDynamicTranslation === 'function') {
+                window.__novaEnableDynamicTranslation(false);
+            }
+        })();
+        """
+
+        for (_, runtime) in runtimes {
+            let controller = runtime.webView.configuration.userContentController
+            controller.removeAllUserScripts()
+            controller.addUserScript(Self.makeJSErrorMonitorScript())
+            controller.addUserScript(Self.makeCompatPolyfillScript())
+            if settings.adBlockerEnabled && settings.enableYouTubeScripts {
+                controller.addUserScript(Self.makeYouTubeAdPruneScript())
+            }
+            controller.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
+                enableBlobDownloadCapture: settings.enableBlobDownloadCapture
+            ))
+            controller.addUserScript(Self.makeShieldAndVideoEndScript(settings: settings))
+            runtime.webView.evaluateJavaScript(runtimeUpdateJS, completionHandler: nil)
         }
     }
 
@@ -283,7 +347,7 @@ final class WebViewPool {
               let state = runtime.webView.interactionState else {
             return
         }
-        inMemoryInteractionStates[tabID] = state
+        cacheInMemoryInteractionState(state, for: tabID)
         guard !isIncognito else { return }
         writeInteractionStateToDisk(state, tabID: tabID)
     }
@@ -301,14 +365,25 @@ final class WebViewPool {
         guard !isIncognito else { return nil }
         let fileURL = stateFileURL(for: tabID)
         if let data = try? Data(contentsOf: fileURL) {
-            inMemoryInteractionStates[tabID] = data
+            cacheInMemoryInteractionState(data, for: tabID)
             return data
         }
         return nil
     }
 
+    private func cacheInMemoryInteractionState(_ state: Any, for tabID: UUID) {
+        inMemoryInteractionStates[tabID] = state
+        inMemoryStateOrder.removeAll { $0 == tabID }
+        inMemoryStateOrder.append(tabID)
+        while inMemoryStateOrder.count > Self.maxInMemoryInteractionStates {
+            let evictedID = inMemoryStateOrder.removeFirst()
+            inMemoryInteractionStates.removeValue(forKey: evictedID)
+        }
+    }
+
     func discardSavedInteractionState(for tabID: UUID) {
         inMemoryInteractionStates.removeValue(forKey: tabID)
+        inMemoryStateOrder.removeAll { $0 == tabID }
         let fileURL = stateFileURL(for: tabID)
         diskQueue.async {
             try? FileManager.default.removeItem(at: fileURL)
@@ -317,6 +392,7 @@ final class WebViewPool {
 
     func discardAllSavedStates() {
         inMemoryInteractionStates.removeAll()
+        inMemoryStateOrder.removeAll()
         let dir = statesDirectory
         diskQueue.async {
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -329,6 +405,7 @@ final class WebViewPool {
 
     func pruneSavedStates(keeping validTabIDs: Set<UUID>) {
         inMemoryInteractionStates = inMemoryInteractionStates.filter { validTabIDs.contains($0.key) }
+        inMemoryStateOrder.removeAll { !validTabIDs.contains($0) }
         let dir = statesDirectory
         diskQueue.async {
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
@@ -369,11 +446,22 @@ final class WebViewPool {
     }
 
     private func evictIfNeeded(excluding activeID: UUID) {
-        while runtimes.count >= Self.maxLiveWebViewsForiPadAir2 {
+        let availBytes = NovaDiagnosticsLogger.availableMemoryBytes()
+        let lowMemoryThreshold: UInt64 = 180 * 1024 * 1024
+        let effectiveMax = (availBytes > 0 && availBytes < lowMemoryThreshold) ? 2 : Self.maxLiveWebViewsForiPadAir2
+
+        while runtimes.count >= effectiveMax {
             let oldest = runtimes.values
                 .filter { $0.tabID != activeID }
                 .min { $0.lastUsedAt < $1.lastUsedAt }
             guard let victim = oldest else { break }
+            NovaDiagnosticsLogger.shared.recordBreadcrumb(
+                action: "memoria",
+                rawURL: nil,
+                isIncognito: victim.isIncognito,
+                liveWebViewCount: runtimes.count,
+                details: "Evict WebView limite=\(effectiveMax) ram=\(availBytes / (1024 * 1024))MB"
+            )
             storeInteractionState(for: victim.tabID, isIncognito: victim.isIncognito)
             victim.tearDown()
             runtimes.removeValue(forKey: victim.tabID)
@@ -421,63 +509,334 @@ final class WebViewPool {
 
     // MARK: - UserScripts
 
-    private static func makeVideoAndFullscreenEarlyScript() -> WKUserScript {
+    /// Adds ONLY APIs that iPadOS 15 WebKit lacks, and only when they are really missing (feature-detected).
+    /// Modern web apps (ChatGPT, Google, Next.js sites) throw on these and show their own error screen.
+    /// Nothing here pretends a capability exists that it cannot honour: Notification reports "denied".
+    private static func makeCompatPolyfillScript() -> WKUserScript {
+        let js = """
+        (function() {
+            if (window.__novaCompat) return;
+            window.__novaCompat = true;
+            function def(obj, name, fn) {
+                try {
+                    if (obj && typeof obj[name] === 'undefined') {
+                        Object.defineProperty(obj, name, { value: fn, writable: true, configurable: true });
+                    }
+                } catch (e) {}
+            }
+            try {
+                if (typeof AbortSignal !== 'undefined') {
+                    def(AbortSignal, 'timeout', function(ms) {
+                        var c = new AbortController();
+                        setTimeout(function() {
+                            try { c.abort(new DOMException('signal timed out', 'TimeoutError')); } catch (e) { c.abort(); }
+                        }, ms);
+                        return c.signal;
+                    });
+                    def(AbortSignal, 'any', function(signals) {
+                        var c = new AbortController();
+                        var list = Array.prototype.slice.call(signals || []);
+                        for (var i = 0; i < list.length; i++) {
+                            if (list[i].aborted) { c.abort(list[i].reason); return c.signal; }
+                            list[i].addEventListener('abort', (function(s) { return function() { c.abort(s.reason); }; })(list[i]), { once: true });
+                        }
+                        return c.signal;
+                    });
+                }
+            } catch (e) {}
+            try {
+                def(Array.prototype, 'toSorted', function(fn) { return this.slice().sort(fn); });
+                def(Array.prototype, 'toReversed', function() { return this.slice().reverse(); });
+                def(Array.prototype, 'toSpliced', function() { var a = this.slice(); a.splice.apply(a, arguments); return a; });
+                def(Array.prototype, 'with', function(i, v) { var a = this.slice(); var n = i < 0 ? a.length + i : i; if (n < 0 || n >= a.length) throw new RangeError('Invalid index'); a[n] = v; return a; });
+                def(Promise, 'withResolvers', function() {
+                    var resolve, reject;
+                    var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+                    return { promise: promise, resolve: resolve, reject: reject };
+                });
+                def(Object, 'groupBy', function(items, cb) {
+                    var out = Object.create(null); var i = 0;
+                    for (var it of items) { var k = cb(it, i++); (out[k] = out[k] || []).push(it); }
+                    return out;
+                });
+                if (typeof URL !== 'undefined') {
+                    def(URL, 'canParse', function(u, b) { try { new URL(u, b); return true; } catch (e) { return false; } });
+                }
+            } catch (e) {}
+            try {
+                if (typeof window.requestIdleCallback === 'undefined') {
+                    window.requestIdleCallback = function(cb, opts) {
+                        var start = Date.now();
+                        return setTimeout(function() {
+                            cb({ didTimeout: false, timeRemaining: function() { return Math.max(0, 50 - (Date.now() - start)); } });
+                        }, 1);
+                    };
+                    window.cancelIdleCallback = function(id) { clearTimeout(id); };
+                }
+            } catch (e) {}
+            try {
+                // WKWebView has no Notification API. Web apps that read Notification.permission without a guard crash.
+                if (typeof window.Notification === 'undefined') {
+                    var N = function() { throw new TypeError('Notifications are not supported'); };
+                    N.permission = 'denied';
+                    N.maxActions = 0;
+                    N.requestPermission = function(cb) { if (typeof cb === 'function') { try { cb('denied'); } catch (e) {} } return Promise.resolve('denied'); };
+                    Object.defineProperty(window, 'Notification', { value: N, writable: true, configurable: true });
+                }
+            } catch (e) {}
+            try {
+                // Safari before 18 cannot iterate streams with for-await; streaming chat/AI sites rely on it.
+                if (typeof ReadableStream !== 'undefined' && typeof Symbol !== 'undefined' && Symbol.asyncIterator
+                    && !ReadableStream.prototype[Symbol.asyncIterator]) {
+                    var iter = function() {
+                        var reader = this.getReader();
+                        var it = {
+                            next: function() { return reader.read(); },
+                            return: function() { try { reader.releaseLock(); } catch (e) {} return Promise.resolve({ done: true, value: undefined }); }
+                        };
+                        it[Symbol.asyncIterator] = function() { return it; };
+                        return it;
+                    };
+                    Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: iter, writable: true, configurable: true });
+                    if (!ReadableStream.prototype.values) {
+                        Object.defineProperty(ReadableStream.prototype, 'values', { value: iter, writable: true, configurable: true });
+                    }
+                }
+            } catch (e) {}
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+    }
+
+    /// Removes the ad fields from YouTube's own player/next responses before the player reads them
+    /// (the "json-prune" technique). Unlike hiding elements or fast-forwarding ads, the ad is never scheduled.
+    /// Only known ad keys are deleted; if anything throws, the original response is returned untouched.
+    private static func makeYouTubeAdPruneScript() -> WKUserScript {
+        let js = """
+        (function() {
+            try {
+                var h = (location.hostname || '').toLowerCase();
+                var isYT = h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtube-nocookie.com' || h.endsWith('.youtube-nocookie.com');
+                if (!isYT || window.__novaYTPrune) return;
+                window.__novaYTPrune = true;
+
+                var KEYS = ['adPlacements', 'playerAds', 'adSlots'];
+                function prune(o, depth) {
+                    try {
+                        if (!o || typeof o !== 'object' || depth > 3) return o;
+                        for (var i = 0; i < KEYS.length; i++) {
+                            if (Object.prototype.hasOwnProperty.call(o, KEYS[i])) {
+                                try { delete o[KEYS[i]]; } catch (e) { o[KEYS[i]] = undefined; }
+                            }
+                        }
+                        if (o.playerResponse) prune(o.playerResponse, depth + 1);
+                        if (o.response) prune(o.response, depth + 1);
+                        if (Array.isArray(o)) { for (var j = 0; j < o.length && j < 6; j++) prune(o[j], depth + 1); }
+                    } catch (e) {}
+                    return o;
+                }
+
+                var initial;
+                try {
+                    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+                        configurable: true,
+                        get: function() { return initial; },
+                        set: function(v) { initial = prune(v, 0); }
+                    });
+                } catch (e) {}
+
+                var origFetch = window.fetch;
+                if (typeof origFetch === 'function') {
+                    window.fetch = function(input) {
+                        var p = origFetch.apply(this, arguments);
+                        var url = '';
+                        try { url = (typeof input === 'string') ? input : ((input && input.url) || ''); } catch (e) {}
+                        if (url.indexOf('/youtubei/v1/player') === -1 && url.indexOf('/youtubei/v1/next') === -1
+                            && url.indexOf('/youtubei/v1/reel/reel_item_watch') === -1 && url.indexOf('/youtubei/v1/get_watch') === -1) {
+                            return p;
+                        }
+                        return p.then(function(res) {
+                            try {
+                                if (!res || !res.ok) return res;
+                                return res.clone().json().then(function(json) {
+                                    prune(json, 0);
+                                    var headers = new Headers(res.headers);
+                                    headers.delete('content-length');
+                                    headers.delete('content-encoding');
+                                    var out = new Response(JSON.stringify(json), { status: res.status, statusText: res.statusText, headers: headers });
+                                    try { Object.defineProperty(out, 'url', { value: res.url }); } catch (e) {}
+                                    return out;
+                                }).catch(function() { return res; });
+                            } catch (e) { return res; }
+                        });
+                    };
+                }
+            } catch (e) {}
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    private static func makeJSErrorMonitorScript() -> WKUserScript {
+        let js = """
+        (function() {
+            if (window.top !== window.self) return;
+            if (window.__novaJSErrorHooked) return;
+            window.__novaJSErrorHooked = true;
+            window.__novaJSErrors = [];
+
+            function cleanURL(raw) {
+                if (!raw || typeof raw !== 'string') return '';
+                return raw.split('?')[0].split('#')[0].slice(0, 180);
+            }
+
+            function pushError(type, message, source, line) {
+                try {
+                    var entry = {
+                        type: String(type || 'error').slice(0, 40),
+                        message: String(message || 'Error JavaScript').slice(0, 240),
+                        source: cleanURL(source),
+                        line: Number(line) || 0
+                    };
+                    if (window.__novaJSErrors.length >= 30) {
+                        window.__novaJSErrors.shift();
+                    }
+                    window.__novaJSErrors.push(entry);
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaJSError) {
+                        window.webkit.messageHandlers.novaJSError.postMessage(entry);
+                    }
+                } catch (e) {}
+            }
+
+            window.addEventListener('error', function(event) {
+                var msg = event.message || (event.error && event.error.message) || 'Script error';
+                var name = (event.error && event.error.name) ? String(event.error.name) : 'error';
+                if (msg && event.error && event.error.name && msg.indexOf(event.error.name) === -1) {
+                    msg = event.error.name + ': ' + msg;
+                }
+                pushError(name, msg, event.filename || location.href, event.lineno || 0);
+            }, true);
+
+            window.addEventListener('unhandledrejection', function(event) {
+                var reason = event && event.reason;
+                var msg = '';
+                var name = 'unhandledrejection';
+                if (reason && typeof reason === 'object') {
+                    if (reason.name) name = String(reason.name);
+                    msg = reason.message ? (name + ': ' + reason.message) : String(reason);
+                } else {
+                    msg = String(reason || 'Unhandled promise rejection');
+                }
+                pushError(name, msg, location.href, 0);
+            }, true);
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    private static func makeVideoAndFullscreenEarlyScript(enableBlobDownloadCapture: Bool) -> WKUserScript {
+        let blobCaptureFlag = enableBlobDownloadCapture ? "true" : "false"
         let js = """
         (function() {
             if (window.__novaVideoEarly) return;
             window.__novaVideoEarly = true;
 
+            function isSensitiveEarlyHost() {
+                var h = (location.hostname || '').toLowerCase();
+                var list = [
+                    'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
+                    'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
+                    'login.live.com', 'login.microsoft.com',
+                    'auth.openai.com', 'auth0.openai.com', 'auth0.com',
+                    'challenges.cloudflare.com', 'turnstile.cloudflare.com',
+                    'recaptcha.net', 'hcaptcha.com',
+                    'chatgpt.com', 'chat.openai.com', 'drive.google.com', 'docs.google.com'
+                ];
+                for (var i = 0; i < list.length; i++) {
+                    if (h === list[i] || h.endsWith('.' + list[i])) return true;
+                }
+                return false;
+            }
+            var isPopupOrAuthContext = false;
             try {
-                var blobRegistry = new Map();
-                var origCreateObjectURL = URL.createObjectURL;
-                var origRevokeObjectURL = URL.revokeObjectURL;
-                if (typeof origCreateObjectURL === 'function') {
-                    URL.createObjectURL = function(obj) {
-                        var url = origCreateObjectURL.apply(this, arguments);
-                        try {
-                            if (typeof url === 'string' && obj instanceof Blob) {
-                                if (blobRegistry.size >= 16) {
-                                    var oldestKey = blobRegistry.keys().next().value;
-                                    blobRegistry.delete(oldestKey);
+                isPopupOrAuthContext = !!window.opener
+                    || /auth|oauth|login|signin/i.test(window.name || '')
+                    || /\\/(oauth|authorize|signin|login|auth)\\b/i.test(location.pathname || '');
+            } catch (e) {}
+            var skipPrototypeOverrides = isSensitiveEarlyHost() || isPopupOrAuthContext;
+
+            try {
+                if (\(blobCaptureFlag) && window.top === window.self && !skipPrototypeOverrides) {
+                    var blobRegistry = new Map();
+                    var trackedBytes = 0;
+                    var maxTrackedTotalBytes = 64 * 1024 * 1024;
+                    var origCreateObjectURL = URL.createObjectURL;
+                    var origRevokeObjectURL = URL.revokeObjectURL;
+
+                    function evictOldestBlob() {
+                        var oldestKey = blobRegistry.keys().next().value;
+                        if (oldestKey === undefined) return;
+                        var entry = blobRegistry.get(oldestKey);
+                        blobRegistry.delete(oldestKey);
+                        if (entry && entry.size) {
+                            trackedBytes = Math.max(0, trackedBytes - entry.size);
+                        }
+                    }
+
+                    if (typeof origCreateObjectURL === 'function') {
+                        URL.createObjectURL = function(obj) {
+                            var url = origCreateObjectURL.apply(this, arguments);
+                            try {
+                                if (typeof url === 'string' && obj instanceof Blob) {
+                                    var size = Number(obj.size) || 0;
+                                    if (size <= maxTrackedTotalBytes) {
+                                        while (blobRegistry.size >= 16 || (trackedBytes + size > maxTrackedTotalBytes && blobRegistry.size > 0)) {
+                                            evictOldestBlob();
+                                        }
+                                        blobRegistry.set(url, { blob: obj, size: size });
+                                        trackedBytes += size;
+                                    }
                                 }
-                                blobRegistry.set(url, obj);
+                            } catch (e) {}
+                            return url;
+                        };
+                    }
+                    if (typeof origRevokeObjectURL === 'function') {
+                        URL.revokeObjectURL = function(url) {
+                            try {
+                                var entry = blobRegistry.get(url);
+                                if (entry) {
+                                    blobRegistry.delete(url);
+                                    trackedBytes = Math.max(0, trackedBytes - (entry.size || 0));
+                                }
+                            } catch (e) {}
+                            return origRevokeObjectURL.apply(this, arguments);
+                        };
+                    }
+                    window.__novaGetTrackedBlob = function(url) {
+                        var entry = blobRegistry.get(url);
+                        return entry ? entry.blob : null;
+                    };
+
+                    var origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        try {
+                            var href = this.getAttribute ? this.getAttribute('href') : this.href;
+                            if (href && typeof href === 'string' && href.indexOf('blob:') === 0) {
+                                var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || 'archivo';
+                                if (typeof window.__novaStreamBlobURL === 'function') {
+                                    window.__novaStreamBlobURL(href, dlName);
+                                    return;
+                                }
                             }
                         } catch (e) {}
-                        return url;
+                        return origAnchorClick.apply(this, arguments);
                     };
                 }
-                if (typeof origRevokeObjectURL === 'function') {
-                    URL.revokeObjectURL = function(url) {
-                        if (blobRegistry.has(url)) {
-                            setTimeout(function() {
-                                blobRegistry.delete(url);
-                            }, 15000);
-                        }
-                        return origRevokeObjectURL.apply(this, arguments);
-                    };
-                }
-                window.__novaGetTrackedBlob = function(url) {
-                    return blobRegistry.get(url) || null;
-                };
-
-                var origAnchorClick = HTMLAnchorElement.prototype.click;
-                HTMLAnchorElement.prototype.click = function() {
-                    try {
-                        var href = this.getAttribute ? this.getAttribute('href') : this.href;
-                        if (href && typeof href === 'string' && href.indexOf('blob:') === 0) {
-                            var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || 'archivo';
-                            if (typeof window.__novaStreamBlobURL === 'function') {
-                                window.__novaStreamBlobURL(href, dlName);
-                                return;
-                            }
-                        }
-                    } catch (e) {}
-                    return origAnchorClick.apply(this, arguments);
-                };
             } catch (e) {}
 
             try {
-                if (typeof Document !== 'undefined') {
+                if (!skipPrototypeOverrides && typeof Document !== 'undefined') {
                     if (!document.fullscreenEnabled) {
                         Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
                             get: function() { return true; },
@@ -521,9 +880,66 @@ final class WebViewPool {
             window.__novaFindBestVideo = findBestVideo;
 
             var origReqFS = Element.prototype.requestFullscreen || Element.prototype.webkitRequestFullscreen;
+
+            function findVideoInside(target) {
+                try {
+                    if (!target) return null;
+                    if (target.tagName === 'VIDEO') return target;
+                    if (!target.querySelectorAll) return null;
+                    var vids = target.querySelectorAll('video');
+                    var best = null, bestArea = 0;
+                    for (var i = 0; i < vids.length; i++) {
+                        var r = vids[i].getBoundingClientRect();
+                        var area = r.width * r.height;
+                        if (area > bestArea) { bestArea = area; best = vids[i]; }
+                    }
+                    return best;
+                } catch (e) { return null; }
+            }
+
+            // The video must be the main content of the element asking for fullscreen (a player container),
+            // not a page that merely has a small video somewhere.
+            function videoDominates(video, target) {
+                try {
+                    if (target === video) return true;
+                    var vr = video.getBoundingClientRect();
+                    var tr = target.getBoundingClientRect();
+                    var tArea = Math.max(1, tr.width * tr.height);
+                    return (vr.width * vr.height) >= (0.4 * tArea) && vr.width > 120;
+                } catch (e) { return false; }
+            }
+
+            function watchNativeFullscreenExit(v) {
+                try {
+                    if (v.__novaFSWatch) return;
+                    v.__novaFSWatch = true;
+                    v.addEventListener('webkitendfullscreen', function() {
+                        // Leaving the iOS player pauses the element; resume it if it was playing.
+                        if (v.__novaWasPlayingFS && v.paused) {
+                            try { var p = v.play(); if (p && p.catch) p.catch(function() {}); } catch (e) {}
+                        }
+                        v.__novaWasPlayingFS = false;
+                    });
+                } catch (e) {}
+            }
+
             function novaEnterFullscreen() {
                 var target = this;
-                if (target && target.tagName !== 'VIDEO' && typeof origReqFS === 'function') {
+
+                // Prefer the native iOS player (PiP, AirPlay, system controls, smooth rotation) whenever the
+                // element is a video player. Sites keep their own fullscreen button; only the target changes.
+                var inner = findVideoInside(target);
+                if (inner && typeof inner.webkitEnterFullscreen === 'function' && inner.webkitSupportsFullscreen !== false
+                    && videoDominates(inner, target)) {
+                    try {
+                        inner.__novaWasPlayingFS = !inner.paused;
+                        watchNativeFullscreenExit(inner);
+                        inner.webkitEnterFullscreen();
+                        return Promise.resolve();
+                    } catch (err) {}
+                }
+
+                if (typeof origReqFS === 'function') {
                     try {
                         var res = origReqFS.apply(target, arguments);
                         if (res && typeof res.catch === 'function') {
@@ -543,19 +959,16 @@ final class WebViewPool {
                     try {
                         video.webkitEnterFullscreen();
                         return Promise.resolve();
-                    } catch (err) {}
-                }
-                if (typeof origReqFS === 'function') {
-                    try {
-                        return origReqFS.apply(target, arguments);
-                    } catch (e2) {}
+                    } catch (err2) {}
                 }
                 return Promise.resolve();
             }
 
             try {
-                Element.prototype.requestFullscreen = novaEnterFullscreen;
-                Element.prototype.webkitRequestFullscreen = novaEnterFullscreen;
+                if (!skipPrototypeOverrides) {
+                    Element.prototype.requestFullscreen = novaEnterFullscreen;
+                    Element.prototype.webkitRequestFullscreen = novaEnterFullscreen;
+                }
             } catch (e) {}
 
             window.__novaEnterVideoFullscreen = function() {
@@ -666,18 +1079,36 @@ final class WebViewPool {
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
     }
 
-    private static func makeShieldAndVideoEndScript(
-        forceDarkWebPages: Bool,
-        videoPerformanceMode: Bool
-    ) -> WKUserScript {
-        let perfFlag = videoPerformanceMode ? "true" : "false"
-        let darkJS = forceDarkModeToggleJS(enabled: forceDarkWebPages)
+    private static func makeShieldAndVideoEndScript(settings: BrowserSettings) -> WKUserScript {
+        let perfFlag = settings.videoPerformanceMode ? "true" : "false"
+        let ytFlag = settings.enableYouTubeScripts ? "true" : "false"
+        let dynTransFlag = settings.enableDynamicTranslator ? "true" : "false"
+        let blobFlag = settings.enableBlobDownloadCapture ? "true" : "false"
+        let pwdFlag = settings.enablePasswordAutofill ? "true" : "false"
+        let adBlockFlag = settings.adBlockerEnabled ? "true" : "false"
+        let darkJS = forceDarkModeToggleJS(enabled: settings.forceDarkWebPages)
         let js = """
         (function() {
             if (window.__novaShieldInjected) return;
             window.__novaShieldInjected = true;
+            window.__novaFlags = {
+                youtubeScripts: \(ytFlag),
+                dynamicTranslator: \(dynTransFlag),
+                blobCapture: \(blobFlag),
+                passwordAutofill: \(pwdFlag),
+                adBlocker: \(adBlockFlag)
+            };
 
             var isTopFrame = (window.top === window.self);
+            var isPopupWindow = false;
+            try {
+                isPopupWindow = !!window.opener
+                    || /auth|oauth|login|signin/i.test(window.name || '')
+                    || /\\/(oauth|authorize|signin|login|auth)\\b/i.test(location.pathname || '');
+            } catch (e) {}
+            if (isPopupWindow) {
+                return;
+            }
             if (!isTopFrame && !document.querySelector('video')) {
                 document.addEventListener('loadedmetadata', function() {
                     try {
@@ -726,7 +1157,43 @@ final class WebViewPool {
             }
 
             var host = (location.hostname || '').toLowerCase();
-            var isYouTube = (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
+            var sensitiveEndHosts = [
+                'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
+                'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
+                'login.live.com', 'login.microsoft.com',
+                'auth.openai.com', 'auth0.openai.com', 'auth0.com',
+                'challenges.cloudflare.com', 'turnstile.cloudflare.com',
+                'recaptcha.net', 'hcaptcha.com',
+                'chatgpt.com', 'chat.openai.com', 'drive.google.com', 'docs.google.com'
+            ];
+            var isSensitiveHost = false;
+            for (var sIdx = 0; sIdx < sensitiveEndHosts.length; sIdx++) {
+                if (host === sensitiveEndHosts[sIdx] || host.endsWith('.' + sensitiveEndHosts[sIdx])) {
+                    isSensitiveHost = true;
+                    break;
+                }
+            }
+            var isGoogleSearch = isTopFrame
+                && /(^|\\.)google\\.[a-z.]+$/i.test(host)
+                && !/^(drive|docs|accounts|myaccount|mail|calendar|meet|sheets|slides|forms|admin|console|cloud|workspace|play|maps|translate)\\.google\\./i.test(host);
+
+            if (isGoogleSearch && !document.getElementById('brisavio-google-portrait-css')) {
+                var gpStyle = document.createElement('style');
+                gpStyle.id = 'brisavio-google-portrait-css';
+                gpStyle.textContent = [
+                    '@media (max-width: 920px) {',
+                    '  html, body { max-width: 100% !important; overflow-x: hidden !important; box-sizing: border-box !important; }',
+                    '  #searchform, #topabar, #appbar, #cnt, #rcnt, #center_col, #main, #botstuff, #footcnt {',
+                    '    max-width: 100% !important; width: auto !important; min-width: 0 !important;',
+                    '    margin-left: 0 !important; margin-right: 0 !important; box-sizing: border-box !important;',
+                    '  }',
+                    '  #rcnt, #center_col, #topabar { padding-left: 14px !important; padding-right: 14px !important; }',
+                    '}'
+                ].join('\\n');
+                (document.head || document.documentElement).appendChild(gpStyle);
+            }
+
+            var isYouTube = \(ytFlag) && (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
 
             if (\(perfFlag) && isYouTube) {
                 var style = document.createElement('style');
@@ -742,28 +1209,57 @@ final class WebViewPool {
                 (document.head || document.documentElement).appendChild(style);
             }
 
-            var observedShortsPlayers = [];
+            var observedShortsObservers = [];
+            function pruneDisconnectedShortsObservers() {
+                for (var i = observedShortsObservers.length - 1; i >= 0; i--) {
+                    var item = observedShortsObservers[i];
+                    if (!item || !item.el || !item.el.isConnected) {
+                        if (item && item.obs) {
+                            try { item.obs.disconnect(); } catch (e) {}
+                        }
+                        observedShortsObservers.splice(i, 1);
+                    }
+                }
+            }
+
+            function hasObservedShortsPlayer(el) {
+                for (var i = 0; i < observedShortsObservers.length; i++) {
+                    if (observedShortsObservers[i].el === el) return true;
+                }
+                return false;
+            }
+
             function keepShortsControlsVisible() {
                 if (!isYouTube) return;
                 var path = (location.pathname || '/').toLowerCase();
-                if (path.indexOf('/shorts') !== 0) return;
+                if (path.indexOf('/shorts') !== 0) {
+                    if (observedShortsObservers.length > 0) {
+                        for (var k = 0; k < observedShortsObservers.length; k++) {
+                            try { observedShortsObservers[k].obs.disconnect(); } catch (e) {}
+                        }
+                        observedShortsObservers = [];
+                    }
+                    return;
+                }
                 try {
+                    pruneDisconnectedShortsObservers();
                     var players = document.querySelectorAll('ytd-shorts .html5-video-player, ytm-shorts-player, #shorts-player, .html5-video-player');
                     for (var i = 0; i < players.length; i++) {
                         var p = players[i];
                         if (p.classList && p.classList.contains('ytp-autohide')) {
                             p.classList.remove('ytp-autohide');
                         }
-                        if (observedShortsPlayers.indexOf(p) === -1 && typeof MutationObserver === 'function') {
-                            observedShortsPlayers.push(p);
+                        if (!hasObservedShortsPlayer(p) && observedShortsObservers.length < 6 && typeof MutationObserver === 'function') {
                             (function(targetPlayer) {
                                 var obs = new MutationObserver(function() {
                                     if ((location.pathname || '/').toLowerCase().indexOf('/shorts') === 0 &&
+                                        targetPlayer.isConnected &&
                                         targetPlayer.classList && targetPlayer.classList.contains('ytp-autohide')) {
                                         targetPlayer.classList.remove('ytp-autohide');
                                     }
                                 });
                                 obs.observe(targetPlayer, { attributes: true, attributeFilter: ['class'] });
+                                observedShortsObservers.push({ el: targetPlayer, obs: obs });
                             })(p);
                         }
                     }
@@ -840,6 +1336,8 @@ final class WebViewPool {
 
             var lastSweepAt = 0;
             function sweepAdContainers(force) {
+                if (isSensitiveHost) return;
+                if (!(window.__novaFlags && window.__novaFlags.adBlocker)) return;
                 var now = Date.now();
                 if (!force && (now - lastSweepAt) < 1800) return;
                 lastSweepAt = now;
@@ -886,13 +1384,10 @@ final class WebViewPool {
                     var ytStyle = document.createElement('style');
                     ytStyle.id = 'nova-yt-app-css';
                     ytStyle.textContent = [
-                        'ytd-masthead #end, ytd-masthead #voice-search-button, ytd-masthead ytd-topbar-menu-button-renderer, ytd-masthead ytd-notification-topbar-button-renderer, ytd-masthead #avatar-btn {',
+                        'ytd-masthead #voice-search-button {',
                         '  display: none !important;',
                         '}',
                         'ytd-masthead #center { max-width: 580px !important; margin: 0 auto !important; }',
-                        'ytm-mobile-topbar-renderer ytm-topbar-menu-button-renderer, ytm-mobile-topbar-renderer button[aria-label*="Cuenta"], ytm-mobile-topbar-renderer button[aria-label*="Account"] {',
-                        '  display: none !important;',
-                        '}',
                         'html[data-nova-yt-bar="1"] ytd-mini-guide-renderer { display: none !important; }',
                         'html[data-nova-yt-bar="1"] ytd-page-manager { margin-left: 0 !important; padding-bottom: 52px !important; }',
                         'html[data-nova-yt-bar="1"] ytm-app { padding-bottom: 52px !important; }',
@@ -906,9 +1401,6 @@ final class WebViewPool {
                         '}',
                         'html[data-nova-yt-mode="shorts"] .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .ytp-chrome-top-buttons, html[data-nova-yt-mode="shorts"] .ytp-chrome-bottom, html[data-nova-yt-mode="shorts"] .html5-video-player.ytp-autohide .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .html5-video-player.ytp-autohide .ytp-chrome-bottom, html[data-nova-yt-mode="shorts"] ytd-reel-player-header-renderer, html[data-nova-yt-mode="shorts"] #menu-button {',
                         '  opacity: 1 !important; visibility: visible !important; pointer-events: auto !important;',
-                        '}',
-                        'ytd-engagement-panel-section-list-renderer, ytm-engagement-panel-section-list-renderer, ytd-popup-container, tp-yt-paper-dialog, tp-yt-iron-dropdown, ytd-menu-popup-renderer, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model, .ytSheetViewModelHost {',
-                        '  z-index: 3000 !important;',
                         '}',
                         'ytd-engagement-panel-title-header-renderer, ytd-engagement-panel-title-header-renderer #header, ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer {',
                         '  display: flex !important; visibility: visible !important; opacity: 1 !important;',
@@ -1117,6 +1609,7 @@ final class WebViewPool {
                 function onYouTubeRouteChange() {
                     syncYouTubeMode();
                     setTimeout(reportVideoState, 260);
+                    setTimeout(function() { try { syncShortsURL(); ensureSaveButton(); } catch (e) {} }, 500);
                 }
 
                 syncYouTubeMode();
@@ -1147,16 +1640,154 @@ final class WebViewPool {
                     }
                 }, { passive: true });
 
+                function hasOpenYouTubeDialog() {
+                    try {
+                        var dialogs = document.querySelectorAll('tp-yt-paper-dialog, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model');
+                        for (var i = 0; i < dialogs.length; i++) {
+                            var d = dialogs[i];
+                            if (d.getAttribute('aria-hidden') === 'true') continue;
+                            var st = window.getComputedStyle(d);
+                            if (st && st.display !== 'none' && st.visibility !== 'hidden') {
+                                return true;
+                            }
+                        }
+                    } catch (e) {}
+                    return false;
+                }
+
+                // ---- Shorts: keep the address (and therefore history / reload) on the short being watched ----
+                function currentActiveShortId() {
+                    try {
+                        var r = document.querySelector('ytd-reel-video-renderer[is-active]');
+                        if (!r) return null;
+                        var d = r.data || (r.__data && r.__data.data) || null;
+                        if (d) {
+                            var id = (d.command && d.command.reelWatchEndpoint && d.command.reelWatchEndpoint.videoId)
+                                || (d.navigationEndpoint && d.navigationEndpoint.reelWatchEndpoint && d.navigationEndpoint.reelWatchEndpoint.videoId)
+                                || d.videoId;
+                            if (id) return String(id);
+                        }
+                        var a = r.querySelector('a[href*="/shorts/"]');
+                        if (a) {
+                            var href = a.getAttribute('href') || '';
+                            var i = href.indexOf('/shorts/');
+                            if (i >= 0) {
+                                var cand = href.substring(i + 8).split('?')[0].split('&')[0].split('/')[0];
+                                if (cand.length >= 6) return cand;
+                            }
+                        }
+                    } catch (e) {}
+                    return null;
+                }
+
+                function syncShortsURL() {
+                    try {
+                        var path = location.pathname || '';
+                        if (path.indexOf('/shorts/') !== 0) return;
+                        var id = currentActiveShortId();
+                        if (!id) return;
+                        var current = path.substring(8).split('/')[0];
+                        if (id !== current) {
+                            history.replaceState(history.state, '', '/shorts/' + id);
+                        }
+                    } catch (e) {}
+                }
+
+                if (window.__novaShortsSync) clearInterval(window.__novaShortsSync);
+                window.__novaShortsSync = setInterval(function() {
+                    if (document.hidden) return;
+                    if ((location.pathname || '').indexOf('/shorts/') !== 0) return;
+                    syncShortsURL();
+                }, 900);
+
+                // ---- Watch page: a visible "Guardar" button right after Like / Dislike ----
+                function ytText(el) { return ((el && (el.getAttribute('aria-label') || el.textContent)) || '').toLowerCase(); }
+                var SAVE_WORDS = ['guardar', 'save', 'enregistrer', 'salvar', 'speichern', 'salva'];
+                function hasSaveWord(t) {
+                    for (var i = 0; i < SAVE_WORDS.length; i++) { if (t.indexOf(SAVE_WORDS[i]) !== -1) return true; }
+                    return false;
+                }
+
+                function openYouTubeSave() {
+                    try {
+                        // 1) A native Save button, if this layout shows one.
+                        var scope = document.querySelector('ytd-watch-metadata') || document.querySelector('ytm-slim-video-action-bar-renderer') || document;
+                        var buttons = scope.querySelectorAll('button[aria-label]');
+                        for (var i = 0; i < buttons.length; i++) {
+                            var b = buttons[i];
+                            if (b.closest && b.closest('#nova-yt-save-btn')) continue;
+                            if (hasSaveWord(ytText(b)) && (b.offsetParent !== null)) { b.click(); return; }
+                        }
+                        // 2) Otherwise open the overflow menu and press its "Save" entry.
+                        var more = null;
+                        for (var k = 0; k < buttons.length; k++) {
+                            var t = ytText(buttons[k]);
+                            if (t.indexOf('acciones') !== -1 || t.indexOf('more actions') !== -1 || t.indexOf('más') === 0 || t === 'more') { more = buttons[k]; }
+                        }
+                        if (!more) return;
+                        more.click();
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                            tries++;
+                            var items = document.querySelectorAll('ytd-menu-service-item-renderer, ytm-menu-service-item-renderer, yt-list-item-view-model, ytd-menu-navigation-item-renderer');
+                            for (var n = 0; n < items.length; n++) {
+                                var txt = (items[n].textContent || '').toLowerCase();
+                                if (hasSaveWord(txt) && items[n].offsetParent !== null) {
+                                    clearInterval(timer);
+                                    items[n].click();
+                                    return;
+                                }
+                            }
+                            if (tries > 15) clearInterval(timer);
+                        }, 100);
+                    } catch (e) {}
+                }
+
+                function ensureSaveButton() {
+                    try {
+                        var path = (location.pathname || '').toLowerCase();
+                        var existing = document.getElementById('nova-yt-save-btn');
+                        if (path.indexOf('/watch') !== 0) {
+                            if (existing) existing.remove();
+                            return;
+                        }
+                        var like = document.querySelector('ytd-watch-metadata segmented-like-dislike-button-view-model, ytd-watch-metadata ytd-segmented-like-dislike-button-renderer, ytm-slim-video-action-bar-renderer segmented-like-dislike-button-view-model, ytm-segmented-like-dislike-button-renderer, ytm-like-button-renderer');
+                        if (!like || !like.parentNode) return;
+                        if (existing && existing.previousSibling === like) return;
+                        if (existing) existing.remove();
+                        var btn = document.createElement('button');
+                        btn.id = 'nova-yt-save-btn';
+                        btn.type = 'button';
+                        btn.setAttribute('aria-label', 'Guardar en una lista');
+                        btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 14px;margin-left:8px;border:0;border-radius:18px;background:rgba(127,127,127,0.2);color:inherit;font:500 14px/1 Roboto,Arial,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;vertical-align:middle;';
+                        btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 3H7a2 2 0 0 0-2 2v16l7-3 7 3V5a2 2 0 0 0-2-2z"/></svg><span>Guardar</span>';
+                        btn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); openYouTubeSave(); }, true);
+                        like.parentNode.insertBefore(btn, like.nextSibling);
+                    } catch (e) {}
+                }
+
                 var lastHref = location.href;
-                setInterval(function() {
+                if (window.__novaYTInterval) {
+                    clearInterval(window.__novaYTInterval);
+                }
+                window.__novaYTInterval = setInterval(function() {
+                    if (!(window.__novaFlags && window.__novaFlags.youtubeScripts)) {
+                        clearInterval(window.__novaYTInterval);
+                        window.__novaYTInterval = null;
+                        return;
+                    }
+                    if (document.hidden) return;
                     if (location.href !== lastHref) {
                         lastHref = location.href;
                         onYouTubeRouteChange();
                     }
-                    sweepAdContainers(false);
-                    attachScopedPlayerObserver();
-                    keepShortsControlsVisible();
-                }, 1500);
+                    if (!hasOpenYouTubeDialog()) {
+                        sweepAdContainers(false);
+                        attachScopedPlayerObserver();
+                        keepShortsControlsVisible();
+                        ensureSaveButton();
+                    }
+                }, 2500);
             }
 
             if (isYouTube) {
@@ -1232,6 +1863,7 @@ final class WebViewPool {
             window.__novaStreamBlobURL = streamBlobURL;
 
             document.addEventListener('click', function(e) {
+                if (!(window.__novaFlags && window.__novaFlags.blobCapture)) return;
                 var anchor = e.target && e.target.closest ? e.target.closest('a[href^="blob:"]') : null;
                 if (anchor && (anchor.hasAttribute('download') || (anchor.getAttribute('href') || '').indexOf('blob:') === 0)) {
                     var href = anchor.getAttribute('href');
@@ -1278,8 +1910,9 @@ final class WebViewPool {
                     var metaViewport = document.querySelector('meta[name="viewport"]');
                     var bodyStyle = body ? window.getComputedStyle(body) : null;
                     var docStyle = docEl ? window.getComputedStyle(docEl) : null;
+                    var sanitizedOriginPath = (location.origin || '') + (location.pathname || '/');
                     return JSON.stringify({
-                        url: location.href,
+                        originPath: sanitizedOriginPath,
                         userAgent: navigator.userAgent,
                         innerWidth: window.innerWidth,
                         innerHeight: window.innerHeight,
@@ -1296,6 +1929,7 @@ final class WebViewPool {
                         },
                         metaViewport: metaViewport ? metaViewport.getAttribute('content') : null,
                         docOverflowX: docStyle ? docStyle.overflowX : null,
+                        jsErrors: Array.isArray(window.__novaJSErrors) ? window.__novaJSErrors : [],
                         bodyMetrics: bodyStyle ? {
                             width: bodyStyle.width,
                             marginLeft: bodyStyle.marginLeft,
@@ -1315,7 +1949,8 @@ final class WebViewPool {
                 var sensitive = [
                     'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
                     'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
-                    'login.live.com', 'login.microsoft.com'
+                    'login.live.com', 'login.microsoft.com',
+                    'auth.openai.com', 'auth0.openai.com', 'auth0.com', 'chatgpt.com'
                 ];
                 for (var i = 0; i < sensitive.length; i++) {
                     if (clean === sensitive[i] || clean.endsWith('.' + sensitive[i])) return true;
@@ -1339,6 +1974,7 @@ final class WebViewPool {
 
             function emitSaveCredential(pwdInput) {
                 try {
+                    if (!(window.__novaFlags && window.__novaFlags.passwordAutofill)) return;
                     if (!pwdInput || !pwdInput.value || pwdInput.value.length < 1) return;
                     var host = (location.hostname || '').toLowerCase();
                     if (!host || isAuthHostname(host)) return;
@@ -1356,6 +1992,7 @@ final class WebViewPool {
             }
 
             document.addEventListener('submit', function(e) {
+                if (!(window.__novaFlags && window.__novaFlags.passwordAutofill)) return;
                 var form = e.target;
                 if (!form || !form.querySelector) return;
                 var pwd = form.querySelector('input[type="password"]');
@@ -1363,11 +2000,13 @@ final class WebViewPool {
             }, true);
 
             document.addEventListener('click', function(e) {
-                var submitBtn = e.target && e.target.closest ? e.target.closest('button[type="submit"], input[type="submit"], button[id*="login" i], button[id*="signin" i], button[name*="login" i]') : null;
-                if (submitBtn) {
-                    var scope = submitBtn.form || submitBtn.closest('div, section, main') || document;
-                    var pwd = scope.querySelector('input[type="password"]');
-                    if (pwd && pwd.value) emitSaveCredential(pwd);
+                if (window.__novaFlags && window.__novaFlags.passwordAutofill) {
+                    var submitBtn = e.target && e.target.closest ? e.target.closest('button[type="submit"], input[type="submit"], button[id*="login" i], button[id*="signin" i], button[name*="login" i]') : null;
+                    if (submitBtn) {
+                        var scope = submitBtn.form || submitBtn.closest('div, section, main') || document;
+                        var pwd = scope.querySelector('input[type="password"]');
+                        if (pwd && pwd.value) emitSaveCredential(pwd);
+                    }
                 }
 
                 var fsBtn = e.target && e.target.closest ? e.target.closest('.ytp-fullscreen-button, .fullscreen-icon, .ytm-fullscreen-button, button[aria-label*="Pantalla completa"], button[aria-label*="pantalla completa"], button[aria-label*="Full screen"], button[aria-label*="Fullscreen"]') : null;
@@ -1432,16 +2071,20 @@ final class WebViewPool {
                     }
                     if (needsRebuild) {
                         var entries = [];
+                        var visited = 0;
+                        var maxVisited = 8000;
                         var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
                         var node;
                         while ((node = walker.nextNode())) {
+                            visited++;
+                            if (visited > maxVisited) break;
                             var parent = node.parentElement;
                             if (!parent) continue;
                             if (skipTags[parent.tagName]) continue;
-                            if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], #nova-yt-bottom-bar, svg')) continue;
+                            if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], [aria-hidden="true"], #nova-yt-bottom-bar, svg, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .fa, .fas, .far, .fab')) continue;
                             var raw = node.nodeValue || '';
                             var trimmed = raw.trim();
-                            if (trimmed.length < 2 || trimmed.length > 900) continue;
+                            if (trimmed.length < 2 || trimmed.length > 800) continue;
                             if (!/[a-zA-Z\\u00C0-\\u024F\\u0400-\\u04FF\\u4E00-\\u9FFF\\u3040-\\u30FF\\uAC00-\\uD7AF]/.test(trimmed)) continue;
                             var leadingMatch = raw.match(/^\\s*/);
                             var trailingMatch = raw.match(/\\s*$/);
@@ -1454,13 +2097,13 @@ final class WebViewPool {
                                 leading: leadingMatch ? leadingMatch[0] : '',
                                 trailing: trailingMatch ? trailingMatch[0] : ''
                             });
-                            if (entries.length >= 1050) break;
+                            if (entries.length >= 520) break;
                         }
 
                         var controls = document.querySelectorAll('input[type="submit"][value], input[type="button"][value], input[placeholder], textarea[placeholder]');
-                        for (var k = 0; k < controls.length && entries.length < 1200; k++) {
+                        for (var k = 0; k < controls.length && entries.length < 600; k++) {
                             var ctrl = controls[k];
-                            if (ctrl.closest && ctrl.closest('.notranslate, #nova-yt-bottom-bar')) continue;
+                            if (ctrl.closest && ctrl.closest('.notranslate, [aria-hidden="true"], #nova-yt-bottom-bar')) continue;
                             if ((ctrl.type === 'submit' || ctrl.type === 'button') && ctrl.value) {
                                 var vTrim = ctrl.value.trim();
                                 if (vTrim.length >= 2 && vTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(vTrim)) {
@@ -1475,7 +2118,7 @@ final class WebViewPool {
                                     });
                                 }
                             }
-                            if (ctrl.placeholder && entries.length < 1200) {
+                            if (ctrl.placeholder && entries.length < 600) {
                                 var pTrim = ctrl.placeholder.trim();
                                 if (pTrim.length >= 2 && pTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(pTrim)) {
                                     entries.push({
@@ -1563,9 +2206,13 @@ final class WebViewPool {
                         window.__novaTransObserver = null;
                     }
                     clearTimeout(window.__novaTransDebounce);
-                    if (!enable || !document.body) return;
+                    if (!enable || !(window.__novaFlags && window.__novaFlags.dynamicTranslator) || !document.body) return;
                     var passes = 0;
                     window.__novaTransObserver = new MutationObserver(function(mutations) {
+                        if (!(window.__novaFlags && window.__novaFlags.dynamicTranslator)) {
+                            window.__novaEnableDynamicTranslation(false);
+                            return;
+                        }
                         if (window.__novaApplyingTranslation || passes >= 6) return;
                         var addedNodes = false;
                         for (var i = 0; i < mutations.length; i++) {
@@ -1587,7 +2234,7 @@ final class WebViewPool {
                 } catch (e) {}
             };
 
-            window.__novaDarkScript = true;
+            window.__novaShieldDarkInit = true;
             \(darkJS)
 
             sweepAdContainers(true);
@@ -1598,6 +2245,28 @@ final class WebViewPool {
             }, 900);
             document.addEventListener('loadedmetadata', reportVideoState, true);
             document.addEventListener('playing', reportVideoState, true);
+            window.addEventListener('pagehide', function() {
+                try {
+                    if (window.__novaYTInterval) {
+                        clearInterval(window.__novaYTInterval);
+                        window.__novaYTInterval = null;
+                    }
+                    clearTimeout(window.__novaShortsScrollTimer);
+                    clearTimeout(window.__novaTransDebounce);
+                    if (window.__novaTransObserver) {
+                        window.__novaTransObserver.disconnect();
+                        window.__novaTransObserver = null;
+                    }
+                    if (typeof observedShortsObservers !== 'undefined' && Array.isArray(observedShortsObservers)) {
+                        for (var i = 0; i < observedShortsObservers.length; i++) {
+                            if (observedShortsObservers[i] && observedShortsObservers[i].obs) {
+                                observedShortsObservers[i].obs.disconnect();
+                            }
+                        }
+                        observedShortsObservers = [];
+                    }
+                } catch (e) {}
+            }, { passive: true });
         })();
         """
         return WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: false)

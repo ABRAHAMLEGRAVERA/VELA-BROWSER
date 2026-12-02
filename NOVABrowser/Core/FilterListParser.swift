@@ -154,7 +154,16 @@ enum FilterListParser {
 
     static func essentialServiceSafeguards() -> [ContentBlockerRule] {
         // One rule per host without regex alternation (|), preserving WebKit WKContentRuleListStore compatibility.
-        let subdomainHosts: Set<String> = ["gstatic.com", "googleusercontent.com", "recaptcha.net"]
+        let subdomainHosts: Set<String> = [
+            "gstatic.com",
+            "googleusercontent.com",
+            "recaptcha.net",
+            "hcaptcha.com",
+            "auth0.com",
+            "chatgpt.com",
+            "oaistatic.com",
+            "oaiusercontent.com"
+        ]
         var patterns: [String] = []
         let allHosts = BrowserIdentity.loginHosts + BrowserIdentity.essentialServiceHosts
         for host in allHosts {

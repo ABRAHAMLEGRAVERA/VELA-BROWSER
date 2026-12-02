@@ -55,6 +55,18 @@ enum BrowserIdentity {
         uaProbeWebView = probe
         uaLock.unlock()
 
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak probe] in
+            uaLock.lock()
+            let stillActive = (probe != nil && uaProbeWebView === probe)
+            if stillActive {
+                uaProbeWebView = nil
+            }
+            uaLock.unlock()
+            if stillActive {
+                probe?.stopLoading()
+            }
+        }
+
         probe.evaluateJavaScript("navigator.userAgent") { result, _ in
             let ua = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             uaLock.lock()
@@ -68,8 +80,11 @@ enum BrowserIdentity {
                 }
                 measuredSystemUserAgent = normalized
             }
-            uaProbeWebView = nil
+            if uaProbeWebView === probe {
+                uaProbeWebView = nil
+            }
             uaLock.unlock()
+            probe.stopLoading()
         }
     }
 
@@ -110,17 +125,28 @@ enum BrowserIdentity {
         "idmsa.apple.com",
         "login.microsoftonline.com",
         "login.live.com",
-        "login.microsoft.com"
+        "login.microsoft.com",
+        "auth.openai.com",
+        "auth0.openai.com",
+        "auth0.com"
     ]
 
-    /// Essential web service hosts protected ONLY in WebKit WKContentRuleList safeguards (never exempted in tracker quickFilter).
+    /// Essential web service hosts protected ONLY in WebKit WKContentRuleList safeguards and prototype isolation.
     static let essentialServiceHosts: [String] = [
         "drive.google.com",
         "docs.google.com",
         "apis.google.com",
         "gstatic.com",
         "googleusercontent.com",
-        "recaptcha.net"
+        "recaptcha.net",
+        "hcaptcha.com",
+        "chatgpt.com",
+        "chat.openai.com",
+        "api.openai.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
+        "challenges.cloudflare.com",
+        "turnstile.cloudflare.com"
     ]
 
     static func isLoginHost(_ host: String) -> Bool {
@@ -134,14 +160,32 @@ enum BrowserIdentity {
         isLoginHost(host)
     }
 
+    /// Hosts for OAuth, Turnstile/CAPTCHAs, ChatGPT/OpenAI, and Google Docs/Drive where tracker/prototype overrides stay passive.
+    static func isSensitiveAuthOrAIHost(_ host: String) -> Bool {
+        let clean = URLResolver.normalizeDomainString(host)
+        guard !clean.isEmpty else { return false }
+        if isLoginHost(clean) {
+            return true
+        }
+        return essentialServiceHosts.contains { clean == $0 || clean.hasSuffix(".\($0)") }
+    }
+
     static func looksLikeEmbeddedSignInRejection(_ url: URL?) -> Bool {
         guard let url = url else { return false }
         let host = (url.host ?? "").lowercased()
         let abs = url.absoluteString.lowercased()
-        guard host.contains("google.") || host.contains("youtube.") else { return false }
-        return abs.contains("disallowed_useragent")
-            || abs.contains("/signin/rejected")
-            || abs.contains("/signin/oauth/error")
+        if host.contains("google.") || host.contains("youtube.") {
+            return abs.contains("disallowed_useragent")
+                || abs.contains("/signin/rejected")
+                || abs.contains("/signin/oauth/error")
+        }
+        if host.contains("openai.com") || host.contains("chatgpt.com") || host.contains("auth0.com") {
+            return abs.contains("disallowed_useragent")
+                || abs.contains("unsupported_browser")
+                || abs.contains("unsupported_webview")
+                || abs.contains("error=access_denied")
+        }
+        return false
     }
 
     static func signInRejectionReasonToken(in url: URL?) -> String? {
@@ -149,6 +193,9 @@ enum BrowserIdentity {
         if abs.contains("disallowed_useragent") { return "disallowed_useragent" }
         if abs.contains("/signin/rejected") { return "signin/rejected" }
         if abs.contains("/signin/oauth/error") { return "signin/oauth/error" }
+        if abs.contains("unsupported_browser") { return "unsupported_browser" }
+        if abs.contains("unsupported_webview") { return "unsupported_webview" }
+        if abs.contains("error=access_denied") { return "access_denied" }
         return nil
     }
 
@@ -173,5 +220,48 @@ enum BrowserIdentity {
             return "\(labels[labels.count - 3]).\(lastTwo)"
         }
         return lastTwo
+    }
+
+    /// Allows unrequested script popups ONLY when destination is nil/about:blank, a strict login host, or the same registrable domain as the opener page.
+    static func shouldAllowScriptPopup(targetURL: URL?, sourceHost: String?) -> Bool {
+        guard let url = targetURL else {
+            return true
+        }
+        let abs = url.absoluteString.lowercased()
+        if abs == "about:blank" || abs.hasPrefix("about:blank#") {
+            return true
+        }
+        guard let targetHost = url.host?.lowercased(), !targetHost.isEmpty else {
+            return false
+        }
+        if isLoginHost(targetHost) {
+            return true
+        }
+        if let sourceHost = sourceHost, !sourceHost.isEmpty {
+            return registrableDomain(of: targetHost) == registrableDomain(of: sourceHost)
+        }
+        return false
+    }
+
+    static func looksLikeUnsupportedModernJS(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let cues = [
+            "invalid regular expression",
+            "lookbehind",
+            "syntaxerror",
+            "unexpected token",
+            "object.hasown",
+            "array.prototype.at",
+            "structuredclone",
+            "navigator.locks",
+            "abortsignal.timeout",
+            "promise.withresolvers",
+            "globalthis",
+            "replaceall",
+            "can't find variable",
+            "cant find variable",
+            "is not a function"
+        ]
+        return cues.contains { lower.contains($0) }
     }
 }

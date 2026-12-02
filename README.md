@@ -1,22 +1,28 @@
-# NOVA Browser (iPadOS 15.0+ / iPad Air 2)
+# Vela (iPadOS 15.0+ / iPad Air 2)
 
 Navegador web nativo para iPad desarrollado en **Swift** y **SwiftUI** sobre **WKWebView**, optimizado específicamente para el hardware del **iPad Air 2 (iPadOS 15.8.9, chip A8X arm64, 2 GB de RAM, pantalla de 9,7")**.
 
+> **Nota sobre compatibilidad de firma y actualización:** la app visible se llama **Vela** (versión **1.4.0**, build **14**), manteniendo el identificador interno histórico `com.novabrowser.ipad` y el esquema `NOVABrowser` para conservar contraseñas del Llavero, pestañas, marcadores y perfiles existentes de CodeMagic.
+
 ## Características principales
 
-- **Diseño minimalista estilo Safari / Chrome iPad**: barra superior limpia con indicador interactivo de seguridad (`https://` / `No seguro` siempre visible en HTTP), recarga inteligente, lector Picture-in-Picture, traductor y cuadro contador `[ N ]` para gestionar pestañas normales y privadas desde tarjetas visuales 4:3 (`TabSnapshotStore`) con reordenamiento (`moveTab`), menú por tarjeta, selección múltiple y reapertura (`Cmd + Shift + T`).
-- **Compatibilidad real con iOS 15.0+ / iPadOS 15.8.9**: sin APIs exclusivas de iOS 16, 17 o 18; objetivos táctiles mínimos de 44 pt y adaptación automática a Portrait, Landscape y Split View. Incluye descripciones de permisos para cámara, micrófono, ubicación y guardado de fotos en `Info.plist`.
-- **Identidad Safari honesta (`BrowserIdentity`) y seguridad HTTPS/TLS**: User-Agent medido en runtime sobre WebKit (`Version/<osVersion> Safari/605.1.15`, omitiendo `Mobile/` para conservar controles tablet en YouTube), popups OAuth con delegados síncronos (`window.opener`, `postMessage`, `window.close`) y respaldo diferido a Safari cuando el proveedor bloquea WebViews embebidos. Incluye `NSAllowsArbitraryLoadsInWebContent = true` en `Info.plist` exclusivamente para permitir navegación web general compatible con Safari, manteniendo ATS estricto para todas las peticiones nativas de la app, sin degradar nunca errores de certificado/TLS a HTTP y mostrando una pantalla intermedia de advertencia con confirmación explícita en sitios sin HTTPS.
-- **Persistencia nativa y gestión de memoria para 2 GB RAM**: `WKWebView.interactionState` en disco para pestañas normales (solo en memoria en modo privado), expulsión selectiva en segundo plano preservando pestaña activa + MRU y `URLCache` acotada (`8 MB` RAM / `64 MB` disco) para evitar `jetsam`.
-- **YouTube optimizado + PiP flotante**: controles nativos accesibles (menú `⋮`, calidad, descripción, botón `×` de comentarios) con CSS estrictamente aislado a YouTube, `MutationObserver` directo sobre `ytp-autohide` en Shorts, audio `AVAudioSession` bajo demanda y captura explícita del vídeo activo antes de pasar a segundo plano.
-- **Bloqueador de anuncios inteligente (`WKContentRuleList`)**: listas EasyList compiladas de forma nativa con separación estricta entre hosts de login (`loginHosts`) y servicios esenciales en reglas `ignore-previous-rules` (`essentialServiceHosts`: Google Drive, Accounts, ReCAPTCHA, CDNs y reproductores de vídeo).
-- **Gestor de descargas con reconexión en segundo plano**: `URLSession` background (identificado por `taskDescription` + `reconnectBackgroundTasks()` tras relanzamiento) para flujos únicos que continúan al salir de NOVA; descargas multihilo segmentadas en app activa (con pausa segura al expirar el tiempo en segundo plano para conservar segmentos) y streaming `blob:` (`URL.createObjectURL` + `HTMLAnchorElement.prototype.click`, límite `150 MB`) guardado en `Archivos > En mi iPad > NOVA Browser > Descargas`.
-- **Traductor web integrado y seguro**: aviso de privacidad explícito antes de enviar texto externo, memoria de idioma por sitio, detección en páginas dinámicas (`MutationObserver` acotado) y catálogo local instantáneo.
-- **Configuración profesional en 8 secciones**: Apariencia, Navegación, Privacidad y seguridad, Bloqueador de anuncios, Descargas, Traductor, Almacenamiento y caché (desglose real en bytes e inspección/borrado por sitio en `WKWebsiteDataStore`) y Avanzado.
+- **Identidad unificada y versionado real (`AppIdentity.swift` + `scripts/bump_build.sh`)**: `CFBundleDisplayName` = `Vela`, versión `1.4.0` (`14`) enlazada con `$(MARKETING_VERSION)` y `$(CURRENT_PROJECT_VERSION)` en `Info.plist`, logotipo 3D en todas las resoluciones de `AppIcon.appiconset` (PNG RGB opacos sin canal alfa) y `VelaEmblemView` en la página de inicio y pantalla de arranque (`LaunchScreen.storyboard`).
+- **Diseño adaptable para iPad y Split View (`TopToolbarView.swift`)**: barra superior con indicador de seguridad (`No seguro` siempre visible en HTTP), botones de navegación y pestañas (`[ N ]`, `+`, `...`) con `layoutPriority(2)` y soporte para Split View ultraestrecho (`< 430 pt`) moviendo PiP y pantalla completa de vídeo al menú `...` cuando falta espacio.
+- **Compatibilidad WebKit 15, OAuth/ChatGPT y alineación en Google Search (`WebViewPool.swift`, `WebViewRepresentable.swift`, `BrowserIdentity.swift`)**:
+  - Aislamiento estricto de prototipos (`URL.createObjectURL`, `URL.revokeObjectURL`, `HTMLAnchorElement.prototype.click`, `Document.prototype.fullscreenEnabled` y `Element.prototype.requestFullscreen`) en flujos OAuth/popups (incluyendo contextos con `COOP: same-origin`), Turnstile/reCAPTCHA, ChatGPT/OpenAI y Google Drive/Docs.
+  - Cierre de popups protegido frente a carreras asíncronas (`PopupWebViewDelegate.isClosed`) y detección ampliada de errores JS modernos incompatibles con WebKit 15 (`globalThis`, `replaceAll`, `AbortSignal.timeout`, `Promise.withResolvers`, lookbehind) con acceso directo **"Abrir en Safari"**.
+  - Regla CSS acotada exclusivamente a **Google Search** bajo `@media (max-width: 920px)` para centrar y contener los resultados en vertical/Split View sin alterar Google Drive, Docs, Accounts ni el modo horizontal.
+- **Traductor seguro, limpieza de memoria y cierre por lotes (`BrowserViewModel.swift`, `WebViewPool.swift`)**:
+  - Traductor que excluye iconos tipográficos (`.material-icons`, `.material-symbols-*`, `.fa*`, `[aria-hidden="true"]`, `svg`) y cancela tareas al cambiar o cerrar pestañas.
+  - Limpieza automática de `setInterval`, `setTimeout` y `MutationObserver` en `pagehide`.
+  - `closeTabs(_:)` atómico en una sola pasada para selección múltiple en `TabSwitcherView`.
+- **Descargas seguras y diagnósticos (`DownloadManager.swift`, `NovaDiagnosticsLogger.swift`)**:
+  - Comprobación previa de espacio libre en disco antes de descargar blobs o archivos multihilo.
+  - Exportación de `log.txt` con identidad y compilación reales de **Vela**, redacción de consultas/fragmentos/pestañas privadas, breadcrumbs y métricas MetricKit.
 
-## Cómo compilar en CodeMagic
+## Cómo compilar en CodeMagic o Xcode
 
-1. Sube el contenido de la carpeta `NOVA-BROWSER` a la raíz de un repositorio en GitHub (de modo que `codemagic.yaml` y `NOVABrowser.xcodeproj` queden en la raíz).
-2. Conecta el repositorio en **CodeMagic**.
-3. Selecciona `ios-nova-browser-signed` o `ios-nova-browser-unsigned`.
-4. **Pendiente de prueba en iPad físico (CodeMagic + iPad Air 2 iPadOS 15.8.9)**: compilación Xcode/XCTest en vivo y verificación interactiva de Google Login, descarga de archivo grande en Google Drive, fluidez en YouTube/Shorts, diagnóstico de desplazamiento horizontal en Google Search y uso de RAM en blobs de 100 MB.
+1. Sube el contenido de la carpeta `NOVA-BROWSER` a la raíz de tu repositorio en GitHub (donde queden `codemagic.yaml`, `NOVABrowser.xcodeproj`, `scripts/` y `NOVABrowser/`).
+2. Para incrementar compilación/versión antes de subir una nueva entrega, ejecuta `./scripts/bump_build.sh`.
+3. En Xcode o CodeMagic selecciona el proyecto `NOVABrowser.xcodeproj` y el esquema `NOVABrowser`.
+4. **Pendiente de compilación y prueba en macOS / iPad físico**: al desarrollarse y empaquetarse desde Linux, la compilación con `xcodebuild`, la suite `NOVABrowserTests` y las pruebas reales sobre iPad Air 2 (iPadOS 15.8.9) requieren ejecutarse en Xcode / CodeMagic y dispositivo físico.

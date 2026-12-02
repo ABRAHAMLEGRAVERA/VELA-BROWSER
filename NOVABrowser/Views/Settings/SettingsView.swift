@@ -5,16 +5,33 @@ struct SettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject var viewModel: BrowserViewModel
 
+    private enum SettingsAlertType: Identifiable {
+        case clearHistory
+        case clearCookies
+        case clearPasswords
+        case clearAllData
+
+        var id: Int {
+            switch self {
+            case .clearHistory: return 1
+            case .clearCookies: return 2
+            case .clearPasswords: return 3
+            case .clearAllData: return 4
+            }
+        }
+    }
+
+    private struct ExportedLogItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     @State private var breakdown = StorageBreakdown()
-    @State private var showClearHistoryAlert = false
-    @State private var showClearCookiesAlert = false
-    @State private var showClearPasswordsAlert = false
-    @State private var showClearAllDataAlert = false
+    @State private var activeAlert: SettingsAlertType? = nil
+    @State private var exportedLogItem: ExportedLogItem? = nil
 
     private var appVersionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(version) (\(build))"
+        AppIdentity.formattedVersion
     }
 
     var body: some View {
@@ -103,7 +120,7 @@ struct SettingsView: View {
                 // 3. Privacidad y seguridad
                 Section(
                     header: Text("Privacidad y seguridad"),
-                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Si un sitio no admite HTTPS, NOVA vuelve a HTTP automáticamente y muestra «No seguro» en la barra.")
+                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Si un sitio no admite HTTPS, \(AppIdentity.displayName) vuelve a HTTP automáticamente y muestra «No seguro» en la barra.")
                 ) {
                     Toggle("Actualizar HTTP a HTTPS automáticamente", isOn: Binding(
                         get: { viewModel.settings.upgradeHTTPToHTTPS },
@@ -133,7 +150,7 @@ struct SettingsView: View {
                     }
 
                     Button("Borrar contraseñas guardadas") {
-                        showClearPasswordsAlert = true
+                        activeAlert = .clearPasswords
                     }
                     .foregroundColor(.red)
                 }
@@ -196,7 +213,7 @@ struct SettingsView: View {
                 // 5. Descargas
                 Section(
                     header: Text("Descargas"),
-                    footer: Text("Los archivos descargados se guardan en Archivos > En mi iPad > NOVA Browser > Descargas.")
+                    footer: Text("Los archivos descargados se guardan en \(AppIdentity.filesFolderDisplayPath).")
                 ) {
                     HStack {
                         Text("Descargas activas")
@@ -221,29 +238,11 @@ struct SettingsView: View {
                     header: Text("Traductor"),
                     footer: Text("Cuando traduces una página, el texto visible se envía a Google Translate.")
                 ) {
-                    Picker("Idioma predeterminado", selection: Binding(
-                        get: { viewModel.settings.defaultTranslationLanguage },
-                        set: { lang in
-                            viewModel.updateSettings { $0.defaultTranslationLanguage = lang }
-                        }
-                    )) {
-                        ForEach(TranslationLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-
                     HStack {
-                        Text("Idiomas recordados por sitio")
+                        Text("Traducir a")
                         Spacer()
-                        Text("\(viewModel.settings.siteTranslationLanguages.count)")
+                        Text("Español")
                             .foregroundColor(.secondary)
-                    }
-
-                    if !viewModel.settings.siteTranslationLanguages.isEmpty {
-                        Button("Olvidar preferencias por sitio") {
-                            viewModel.updateSettings { $0.siteTranslationLanguages.removeAll() }
-                            viewModel.showToast("Preferencias de idioma por sitio restablecidas")
-                        }
                     }
                 }
 
@@ -272,25 +271,25 @@ struct SettingsView: View {
                     }
 
                     Button("Limpiar historial") {
-                        showClearHistoryAlert = true
+                        activeAlert = .clearHistory
                     }
                     .foregroundColor(.red)
 
                     Button("Limpiar cookies y sesiones") {
-                        showClearCookiesAlert = true
+                        activeAlert = .clearCookies
                     }
                     .foregroundColor(.red)
 
                     Button("Limpiar todos los datos de navegación") {
-                        showClearAllDataAlert = true
+                        activeAlert = .clearAllData
                     }
                     .foregroundColor(.red)
                 }
 
-                // 8. Avanzado
+                // 8. Avanzado y Diagnóstico
                 Section(
-                    header: Text("Avanzado"),
-                    footer: Text("La optimización de vídeo reduce animaciones pesadas de YouTube en iPad Air 2 y habilita Picture in Picture.")
+                    header: Text("Avanzado y Diagnóstico"),
+                    footer: Text("El archivo log.txt reúne actividad reciente, errores JS, terminaciones de WebKit y diagnósticos MetricKit sin incluir contraseñas, cookies, consultas ni URLs privadas.")
                 ) {
                     Toggle("Optimización de vídeo y YouTube", isOn: Binding(
                         get: { viewModel.settings.videoPerformanceMode },
@@ -299,14 +298,56 @@ struct SettingsView: View {
                         }
                     ))
 
+                    Button {
+                        if let url = viewModel.createExportLogFileURL() {
+                            exportedLogItem = ExportedLogItem(url: url)
+                        } else {
+                            viewModel.showToast("No se pudo generar log.txt")
+                        }
+                    } label: {
+                        Label("Generar y exportar log.txt", systemImage: "doc.text.fill")
+                    }
+
+                    Button {
+                        viewModel.copyFullLogToClipboard()
+                    } label: {
+                        Label("Copiar log completo al portapapeles", systemImage: "doc.on.doc")
+                    }
+
+                    Button("Copiar registro de actividad (breadcrumbs)") {
+                        viewModel.copyBreadcrumbsLog()
+                    }
+
+                    Button("Copiar registro de fallos (MetricKit)") {
+                        viewModel.copyCrashDiagnostics()
+                    }
+
                     Button("Copiar diagnóstico de la página activa") {
                         viewModel.copyPageDiagnostics()
                     }
 
                     HStack {
+                        Text("RAM disponible")
+                        Spacer()
+                        Text("\(NovaDiagnosticsLogger.availableMemoryBytes() / (1024 * 1024)) MB")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("WebViews vivos")
+                        Spacer()
+                        Text("\(viewModel.webViewPool.liveWebViewsCount)")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("Errores JS / MetricKit")
+                        Spacer()
+                        Text("\(viewModel.diagnosticsLogger.recentJSErrors().count) / \(viewModel.diagnosticsLogger.metricKitDiagnostics().count)")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
                         Text("Aplicación")
                         Spacer()
-                        Text("NOVA Browser")
+                        Text(AppIdentity.displayName)
                             .foregroundColor(.secondary)
                     }
                     HStack {
@@ -328,6 +369,54 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+
+                // 9. Aislamiento de scripts (diagnóstico)
+                Section(
+                    header: Text("Aislamiento de scripts (diagnóstico)"),
+                    footer: Text("Permite activar o desactivar por separado cada módulo inyectado de \(AppIdentity.displayName) para aislar fallos en sitios concretos.")
+                ) {
+                    Toggle("Scripts de YouTube", isOn: Binding(
+                        get: { viewModel.settings.enableYouTubeScripts },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableYouTubeScripts = value }
+                        }
+                    ))
+
+                    Toggle("Traductor dinámico", isOn: Binding(
+                        get: { viewModel.settings.enableDynamicTranslator },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableDynamicTranslator = value }
+                        }
+                    ))
+
+                    Toggle("Captura de blobs y descargas", isOn: Binding(
+                        get: { viewModel.settings.enableBlobDownloadCapture },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableBlobDownloadCapture = value }
+                        }
+                    ))
+
+                    Toggle("Autorrelleno de contraseñas", isOn: Binding(
+                        get: { viewModel.settings.enablePasswordAutofill },
+                        set: { value in
+                            viewModel.updateSettings { $0.enablePasswordAutofill = value }
+                        }
+                    ))
+
+                    Toggle("Detección de página en blanco", isOn: Binding(
+                        get: { viewModel.settings.enableBlankPageDetection },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableBlankPageDetection = value }
+                        }
+                    ))
+
+                    Toggle("Bloqueador de anuncios", isOn: Binding(
+                        get: { viewModel.settings.adBlockerEnabled },
+                        set: { value in
+                            viewModel.setAdBlockerEnabled(value)
+                        }
+                    ))
+                }
             }
             .navigationTitle("Ajustes")
             .navigationBarTitleDisplayMode(.inline)
@@ -341,40 +430,51 @@ struct SettingsView: View {
             .onAppear {
                 refreshStorage()
             }
-            .alert("¿Limpiar historial?", isPresented: $showClearHistoryAlert) {
-                Button("Limpiar", role: .destructive) {
-                    viewModel.clearHistory()
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se borrará todo el historial de navegación guardado.")
+            .sheet(item: $exportedLogItem) { item in
+                ShareSheetView(activityItems: [item.url])
             }
-            .alert("¿Limpiar cookies?", isPresented: $showClearCookiesAlert) {
-                Button("Limpiar", role: .destructive) {
-                    viewModel.clearCookies()
-                    refreshStorage()
+            .alert(item: $activeAlert) { alertType in
+                switch alertType {
+                case .clearHistory:
+                    return Alert(
+                        title: Text("¿Limpiar historial?"),
+                        message: Text("Se borrará todo el historial de navegación guardado."),
+                        primaryButton: .destructive(Text("Limpiar")) {
+                            viewModel.clearHistory()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearCookies:
+                    return Alert(
+                        title: Text("¿Limpiar cookies?"),
+                        message: Text("Esto cerrará sesión en los sitios web donde hayas iniciado sesión."),
+                        primaryButton: .destructive(Text("Limpiar")) {
+                            viewModel.clearCookies()
+                            refreshStorage()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearPasswords:
+                    return Alert(
+                        title: Text("¿Borrar contraseñas?"),
+                        message: Text("Se eliminarán todas las contraseñas guardadas en el Llavero de \(AppIdentity.displayName)."),
+                        primaryButton: .destructive(Text("Borrar todas")) {
+                            viewModel.passwordStore.deleteAllCredentials()
+                            viewModel.showToast("Contraseñas eliminadas")
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearAllData:
+                    return Alert(
+                        title: Text("¿Limpiar todos los datos?"),
+                        message: Text("Se eliminarán el historial, las cookies, la caché, las miniaturas y el almacenamiento local de sitios web."),
+                        primaryButton: .destructive(Text("Limpiar todo")) {
+                            viewModel.clearAllBrowsingData()
+                            refreshStorage()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
                 }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Esto cerrará sesión en los sitios web donde hayas iniciado sesión.")
-            }
-            .alert("¿Borrar contraseñas?", isPresented: $showClearPasswordsAlert) {
-                Button("Borrar todas", role: .destructive) {
-                    viewModel.passwordStore.deleteAllCredentials()
-                    viewModel.showToast("Contraseñas eliminadas")
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se eliminarán todas las contraseñas guardadas en el Llavero de NOVA.")
-            }
-            .alert("¿Limpiar todos los datos?", isPresented: $showClearAllDataAlert) {
-                Button("Limpiar todo", role: .destructive) {
-                    viewModel.clearAllBrowsingData()
-                    refreshStorage()
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se eliminarán el historial, las cookies, la caché, las miniaturas y el almacenamiento local de sitios web.")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())

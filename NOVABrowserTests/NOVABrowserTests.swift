@@ -36,6 +36,15 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(BrowserIdentity.signInRejectionReasonToken(in: rejected), "disallowed_useragent")
         XCTAssertFalse(BrowserIdentity.looksLikeEmbeddedSignInRejection(URL(string: "https://www.google.com/search?q=swift")))
 
+        XCTAssertTrue(BrowserIdentity.isLoginHost("auth.openai.com"))
+        XCTAssertTrue(BrowserIdentity.isLoginHost("auth0.openai.com"))
+        XCTAssertTrue(BrowserIdentity.essentialServiceHosts.contains("chatgpt.com"))
+        XCTAssertTrue(BrowserIdentity.essentialServiceHosts.contains("oaistatic.com"))
+        XCTAssertTrue(BrowserIdentity.essentialServiceHosts.contains("challenges.cloudflare.com"))
+        let openAIRejected = URL(string: "https://auth.openai.com/authorize?error=unsupported_webview")
+        XCTAssertTrue(BrowserIdentity.looksLikeEmbeddedSignInRejection(openAIRejected))
+        XCTAssertEqual(BrowserIdentity.signInRejectionReasonToken(in: openAIRejected), "unsupported_webview")
+
         XCTAssertEqual(BrowserIdentity.registrableDomain(of: "news.bbc.co.uk"), "bbc.co.uk")
         XCTAssertEqual(BrowserIdentity.registrableDomain(of: "sub.tienda.com.mx"), "tienda.com.mx")
         XCTAssertEqual(BrowserIdentity.registrableDomain(of: "ads.example.com"), "example.com")
@@ -77,6 +86,11 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(decoded.defaultTranslationLanguage, .spanish)
         XCTAssertFalse(decoded.hasSeenTranslationPrivacyNotice)
         XCTAssertTrue(decoded.siteTranslationLanguages.isEmpty)
+        XCTAssertTrue(decoded.enableYouTubeScripts)
+        XCTAssertTrue(decoded.enableDynamicTranslator)
+        XCTAssertTrue(decoded.enableBlobDownloadCapture)
+        XCTAssertTrue(decoded.enablePasswordAutofill)
+        XCTAssertTrue(decoded.enableBlankPageDetection)
     }
 
     func testFilterListParserProtectsYouTubeAndEssentialServices() throws {
@@ -114,6 +128,12 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(filters.contains { $0.contains("drive\\.google\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("accounts\\.google\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("gstatic\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("chatgpt\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("api\\.openai\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("auth\\.openai\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("oaistatic\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("challenges\\.cloudflare\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("turnstile\\.cloudflare\\.com") })
     }
 
     func testAdBlockQuickFilterProtectsAuthAndMatchesRegistrableSuffix() {
@@ -130,6 +150,7 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://connect.facebook.com/pixel")!, currentHost: "example.com", isMainFrame: false))
         XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://www.paypal.com/pixel")!, currentHost: "example.com", isMainFrame: false))
         XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge")!, currentHost: "chatgpt.com", isMainFrame: false))
         XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://drive.google.com/file/d/123")!, currentHost: nil, isMainFrame: true))
     }
 
@@ -213,7 +234,8 @@ final class NOVABrowserTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = PersistenceStore(directory: tempDir)
-        let vm = BrowserViewModel(store: store, prepareAdBlocker: false)
+        let diagLogger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: diagLogger)
 
         let rootID = vm.activeTabID
         vm.navigate(to: URL(string: "https://example.com")!, in: rootID)
@@ -252,10 +274,39 @@ final class NOVABrowserTests: XCTestCase {
         let normalOrderAfterBackward = vm.tabs.filter { !$0.isIncognito }.map(\.id)
         XCTAssertEqual(normalOrderAfterBackward, [tabC, tabB, rootID])
 
-        // goBack when !canGoBack preserves current URL instead of destroying view
+        // goBack / goForward when !canGoBack / !canGoForward preserves current URL instead of destroying view
         let currentURLBeforeBack = vm.activeTab.urlString
         vm.goBack()
+        vm.goForward()
         XCTAssertEqual(vm.activeTab.urlString, currentURLBeforeBack)
+        XCTAssertFalse(vm.activeTab.isLoading)
+
+        // Toolbar '+' workflow creates a new normal tab directly without affecting existing tabs
+        let beforePlusCount = vm.tabs.count
+        vm.createNewTab(isIncognito: false)
+        XCTAssertEqual(vm.tabs.count, beforePlusCount + 1)
+        XCTAssertFalse(vm.activeTab.isIncognito)
+        XCTAssertTrue(vm.activeTab.isStartPage)
+
+        // Closing a non-active tab deletes ONLY that tab and keeps the active tab selected
+        let activeAfterPlus = vm.activeTabID
+        vm.closeTab(tabB)
+        XCTAssertFalse(vm.tabs.contains(where: { $0.id == tabB }))
+        XCTAssertEqual(vm.activeTabID, activeAfterPlus)
+
+        // SPA URL change resets stale translation/error flags and syncs history flags
+        vm.navigate(to: URL(string: "https://www.youtube.com/watch?v=1")!, in: activeAfterPlus)
+        vm.handleWebViewURLChange(
+            tabID: activeAfterPlus,
+            url: URL(string: "https://www.youtube.com/watch?v=2")!,
+            canGoBack: true,
+            canGoForward: false
+        )
+        XCTAssertEqual(vm.activeTab.urlString, "https://www.youtube.com/watch?v=2")
+        XCTAssertTrue(vm.activeTab.canGoBack)
+        XCTAssertFalse(vm.activeTab.canGoForward)
+        XCTAssertFalse(vm.activeTab.isPageTranslated)
+        XCTAssertFalse(vm.activeTab.isTranslating)
     }
 
     func testDownloadItemSegmentsPersistAcrossPause() throws {
@@ -346,7 +397,7 @@ final class NOVABrowserTests: XCTestCase {
 
     func testPageTranslatorBatchingTaggedParsingAndLocalCatalog() {
         let nodes = [
-            TranslationTextNode(id: 0, text: "Welcome to NOVA"),
+            TranslationTextNode(id: 0, text: "Welcome to Vela"),
             TranslationTextNode(id: 1, text: "Fast browsing for iPad")
         ]
         let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
@@ -361,5 +412,223 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("  Buy Now ", targetLanguageCode: "es"), "Comprar ahora")
         XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Accept All", targetLanguageCode: "es"), "Aceptar todo")
         XCTAssertNil(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "en"))
+
+        let builtURL = PageTranslatorService.buildTranslateRequestURL(
+            for: "[NVX_0] A & B = C + 100%",
+            targetLanguageCode: "es"
+        )
+        XCTAssertNotNil(builtURL)
+        let query = builtURL?.query ?? ""
+        XCTAssertFalse(query.contains("& B"))
+        XCTAssertTrue(query.contains("tl=es"))
+    }
+
+    func testPageTranslatorOutcomeHandlesEmptyAndLocalCatalogAndCancellation() async {
+        let emptyOutcome = await PageTranslatorService.translateNodesOutcome([], targetLanguageCode: "es")
+        XCTAssertEqual(emptyOutcome, .noTranslatableText)
+
+        let localOnlyNodes = [
+            TranslationTextNode(id: 0, text: "Buy Now"),
+            TranslationTextNode(id: 1, text: "Add to Cart")
+        ]
+        let localOutcome = await PageTranslatorService.translateNodesOutcome(localOnlyNodes, targetLanguageCode: "es")
+        XCTAssertEqual(localOutcome, .translated([0: "Comprar ahora", 1: "Agregar al carrito"]))
+
+        let cancelledTask = Task {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return await PageTranslatorService.translateNodesOutcome(
+                [TranslationTextNode(id: 0, text: "Hello unique string")],
+                targetLanguageCode: "es"
+            )
+        }
+        cancelledTask.cancel()
+        let cancelledOutcome = await cancelledTask.value
+        XCTAssertEqual(cancelledOutcome, .cancelled)
+    }
+
+    func testDiagnosticsLoggerBreadcrumbsUncleanExitRedactionAndLogFile() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_diag_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        XCTAssertEqual(
+            NovaDiagnosticsLogger.redactURL("https://example.com/watch?token=secret#frag", isIncognito: false),
+            "https://example.com/watch"
+        )
+        XCTAssertEqual(
+            NovaDiagnosticsLogger.redactURL("https://secret-private-site.example/doc", isIncognito: true),
+            "(privada)"
+        )
+
+        // Session 1 starts without clean exit -> marks running (cleanExit = false)
+        let session1 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session1.start()
+        XCTAssertFalse(session1.didDetectUncleanPreviousExit)
+
+        for i in 0..<215 {
+            session1.recordBreadcrumb(
+                action: "evento_\(i)",
+                rawURL: "https://example.com/page/\(i)?secret=123",
+                isIncognito: false,
+                liveWebViewCount: 1,
+                synchronousDiskWrite: (i == 214)
+            )
+        }
+        XCTAssertEqual(session1.recentBreadcrumbs(limit: 300).count, NovaDiagnosticsLogger.maxBreadcrumbs)
+
+        // Session 2 detects unclean previous exit
+        let session2 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session2.start()
+        XCTAssertTrue(session2.didDetectUncleanPreviousExit)
+
+        let fakeTabID = UUID()
+        session2.recordJSError(
+            tabID: fakeTabID,
+            host: "chatgpt.com",
+            isIncognito: false,
+            type: "SyntaxError",
+            message: "Invalid regular expression: lookbehind",
+            source: "https://cdn.oaistatic.com/app.js?v=999",
+            line: 42,
+            liveWebViewCount: 1
+        )
+        session2.recordJSError(
+            tabID: fakeTabID,
+            host: "private.example",
+            isIncognito: true,
+            type: "Error",
+            message: "Private tab failure",
+            source: "https://private.example/secret?q=1",
+            line: 7,
+            liveWebViewCount: 1
+        )
+        session2.recordWebProcessTermination(
+            rawURL: "https://example.com/heavy?session=xyz",
+            isIncognito: false,
+            isPopup: false,
+            liveWebViewCount: 2,
+            recoveryAction: "auto_reload"
+        )
+
+        let exportURL = session2.writeExportLogFile(
+            liveWebViewCount: 2,
+            normalTabsCount: 3,
+            incognitoTabsCount: 1,
+            settings: BrowserSettings()
+        )
+        XCTAssertNotNil(exportURL)
+        if let exportURL = exportURL {
+            let content = try String(contentsOf: exportURL, encoding: .utf8)
+            XCTAssertTrue(content.contains(AppIdentity.displayName.uppercased()))
+            XCTAssertTrue(content.contains(AppIdentity.formattedVersion))
+            XCTAssertTrue(content.contains("SyntaxError"))
+            XCTAssertTrue(content.contains("auto_reload"))
+            XCTAssertFalse(content.contains("secret=123"))
+            XCTAssertFalse(content.contains("session=xyz"))
+            XCTAssertFalse(content.contains("private.example"))
+        }
+
+        session2.markCleanExit(reason: "unit_test", liveWebViewCount: 0)
+        let session3 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session3.start()
+        XCTAssertFalse(session3.didDetectUncleanPreviousExit)
+    }
+
+    func testPopupScopingAndUnsupportedModernJSDetection() {
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: nil, sourceHost: "youtube.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "about:blank"), sourceHost: "youtube.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://accounts.google.com/o/oauth2/auth"), sourceHost: "chatgpt.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://m.youtube.com/watch?v=1"), sourceHost: "www.youtube.com"))
+        XCTAssertFalse(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://ads-tracker.example/offer"), sourceHost: "youtube.com"))
+
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("SyntaxError: Invalid regular expression: invalid group specifier name"))
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("TypeError: Object.hasOwn is not a function"))
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("ReferenceError: Can't find variable: globalThis"))
+        XCTAssertFalse(BrowserIdentity.looksLikeUnsupportedModernJS("The request timed out."))
+        XCTAssertTrue(BrowserIdentity.isSensitiveAuthOrAIHost("challenges.cloudflare.com"))
+        XCTAssertTrue(BrowserIdentity.isSensitiveAuthOrAIHost("chatgpt.com"))
+        XCTAssertFalse(BrowserIdentity.isSensitiveAuthOrAIHost("doubleclick.net"))
+    }
+
+    @MainActor
+    func testCloseTabUsesMRUFallbackUndoToastAndTranslationPrivacyKeepsSelectedLanguage() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_mru_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PersistenceStore(directory: tempDir)
+        let logger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        logger.start()
+
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: logger)
+        let tab1 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/2"), isIncognito: false, select: true)
+        let tab2 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/3"), isIncognito: false, select: true)
+        let tab3 = vm.activeTabID
+
+        // Access tab1 right before tab3 so MRU order among remaining [tab1, tab2] puts tab1 ahead of index neighbor tab2
+        vm.selectTab(tab1)
+        Thread.sleep(forTimeInterval: 0.01)
+        vm.selectTab(tab3)
+        vm.closeTab(tab3)
+        XCTAssertEqual(vm.activeTabID, tab1)
+        XCTAssertEqual(vm.toastActionTitle, "Deshacer")
+
+        // Triggering Undo restores tab3
+        vm.triggerToastAction()
+        XCTAssertEqual(vm.activeTab.urlString, "https://example.com/3")
+
+        // Closing the final remaining tab creates a clean Start Page
+        for tab in vm.tabs {
+            vm.closeTab(tab.id)
+        }
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertTrue(vm.activeTab.isStartPage)
+
+        // Translation always targets Spanish; the privacy confirmation only records that the notice was seen
+        vm.pendingTranslationLanguage = .french
+        vm.confirmTranslationPrivacyAndTranslate(language: .french)
+        XCTAssertTrue(vm.settings.hasSeenTranslationPrivacyNotice)
+        XCTAssertNil(vm.pendingTranslationLanguage)
+
+        // Unclean exit alert acknowledgement resets banner state
+        vm.showUncleanExitAlert = true
+        vm.acknowledgeUncleanExitAlert()
+        XCTAssertFalse(vm.showUncleanExitAlert)
+    }
+
+    @MainActor
+    func testAppIdentityDiskSpaceAndAtomicBatchCloseTabs() {
+        XCTAssertFalse(AppIdentity.displayName.isEmpty)
+        XCTAssertFalse(AppIdentity.formattedVersion.isEmpty)
+        XCTAssertTrue(AppIdentity.filesFolderDisplayPath.contains(AppIdentity.displayName))
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("brisavio_batch_test_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let dl = DownloadManager(downloadsDirectory: tempDir, enableBackgroundSession: false)
+        XCTAssertTrue(dl.hasSufficientDiskSpace(forExpectedBytes: 1024))
+        XCTAssertFalse(dl.hasSufficientDiskSpace(forExpectedBytes: Int64.max / 2))
+
+        let store = PersistenceStore(directory: tempDir)
+        let logger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: logger)
+
+        let t1 = vm.activeTabID
+        vm.navigate(to: URL(string: "https://example.com/1")!, in: t1)
+        vm.createNewTab(url: URL(string: "https://example.com/2"), isIncognito: false, select: true)
+        let t2 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/3"), isIncognito: false, select: true)
+        let t3 = vm.activeTabID
+
+        vm.closeTabs(Set([t1, t2]))
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertEqual(vm.activeTabID, t3)
+        XCTAssertEqual(vm.recentlyClosedTabs.count, 2)
+        XCTAssertEqual(vm.toastMessage, "2 pestañas cerradas")
+
+        vm.closeTabs(Set([t3]))
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertTrue(vm.activeTab.isStartPage)
     }
 }
