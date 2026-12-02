@@ -1,6 +1,6 @@
 import Foundation
 import MetricKit
-import os.proc
+// os_proc_available_memory is imported through the Objective-C bridging header.
 
 struct NovaBreadcrumbEvent: Codable, Equatable {
     let timestamp: Date

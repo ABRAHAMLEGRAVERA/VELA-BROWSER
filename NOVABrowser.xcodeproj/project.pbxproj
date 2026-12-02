@@ -112,6 +112,7 @@
 		8497C059036BBEA9D05E90A0 /* ad_domains.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = ad_domains.txt; path = NOVABrowser/Resources/ad_domains.txt; sourceTree = SOURCE_ROOT; };
 		4416B281744E93835DB4A246 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = NOVABrowser/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		018CB9F76A211B19F943DEF6 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = NOVABrowser/Base.lproj/LaunchScreen.storyboard; sourceTree = SOURCE_ROOT; };
+		D1A9051C0001000000000005 /* NOVABrowser-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "NOVABrowser-Bridging-Header.h"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -163,6 +164,7 @@
 				4416B281744E93835DB4A246 /* Assets.xcassets */,
 				4CF500BED1336202D905620C /* LaunchScreen.storyboard */,
 				BAE8A8E7F35916FDB437D999 /* Info.plist */,
+				D1A9051C0001000000000005 /* NOVABrowser-Bridging-Header.h */,
 			);
 			name = NOVABrowser;
 			sourceTree = "<group>";
@@ -559,6 +561,7 @@
 		754064D2901B6752E802BA06 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				SWIFT_OBJC_BRIDGING_HEADER = "NOVABrowser/NOVABrowser-Bridging-Header.h";
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
@@ -583,6 +586,7 @@
 		831F0B0E7AD0243B76867D45 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				SWIFT_OBJC_BRIDGING_HEADER = "NOVABrowser/NOVABrowser-Bridging-Header.h";
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
