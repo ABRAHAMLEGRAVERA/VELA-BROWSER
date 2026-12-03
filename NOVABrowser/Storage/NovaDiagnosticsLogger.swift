@@ -439,7 +439,7 @@ final class NovaDiagnosticsLogger: NSObject, MXMetricManagerSubscriber, @uncheck
 
     // MARK: - Queries & Exports
 
-    func recentBreadcrumbs(limit: Int = Self.maxBreadcrumbs) -> [NovaBreadcrumbEvent] {
+    func recentBreadcrumbs(limit: Int = NovaDiagnosticsLogger.maxBreadcrumbs) -> [NovaBreadcrumbEvent] {
         lock.lock()
         let copy = Array(breadcrumbs.suffix(limit))
         lock.unlock()
