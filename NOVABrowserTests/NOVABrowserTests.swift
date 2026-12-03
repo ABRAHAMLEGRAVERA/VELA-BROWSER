@@ -513,7 +513,7 @@ final class NOVABrowserTests: XCTestCase {
             liveWebViewCount: 2,
             normalTabsCount: 3,
             incognitoTabsCount: 1,
-            settings: BrowserSettings()
+            settings: BrowserSettings.default
         )
         XCTAssertNotNil(exportURL)
         if let exportURL = exportURL {
