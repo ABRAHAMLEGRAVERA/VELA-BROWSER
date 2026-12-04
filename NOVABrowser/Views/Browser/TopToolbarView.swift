@@ -41,6 +41,18 @@ struct TopToolbarView: View {
                     viewModel.goForward()
                 }
                 .keyboardShortcut("]", modifiers: .command)
+
+                if !isNarrowSplit {
+                    ToolbarIconButton(
+                        systemName: "house",
+                        accessibilityLabel: "Inicio",
+                        isEnabled: !viewModel.activeTab.isStartPage,
+                        width: buttonHitWidth,
+                        palette: palette
+                    ) {
+                        viewModel.goHome()
+                    }
+                }
             }
 
             // Center Safari-style pill address & search bar
@@ -200,7 +212,7 @@ struct TopToolbarView: View {
                 }
 
                 // Downloads only shows up in the bar while something is downloading (it is always in the menu).
-                if !isNarrowSplit && (downloadManager.activeDownloadsCount > 0 || viewModel.activeTab.detectedVideoURLString != nil) {
+                if !isNarrowSplit && (downloadManager.activeDownloadsCount > 0 || viewModel.activeTab.detectedVideoURLString != nil || !viewModel.activeTab.detectedMedia.isEmpty) {
                     downloadsButton
                 }
 
@@ -451,14 +463,14 @@ struct TopToolbarView: View {
                 Image(systemName: viewModel.activeTab.detectedVideoURLString != nil ? "arrow.down.circle.fill" : "arrow.down.circle")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(
-                        (downloadManager.activeDownloadsCount > 0 || viewModel.activeTab.detectedVideoURLString != nil)
+                        (downloadManager.activeDownloadsCount > 0 || viewModel.activeTab.detectedVideoURLString != nil || !viewModel.activeTab.detectedMedia.isEmpty)
                             ? palette.accent
                             : palette.primaryText.opacity(0.88)
                     )
                     .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
 
-                if downloadManager.activeDownloadsCount > 0 {
-                    Text("\(downloadManager.activeDownloadsCount)")
+                if downloadManager.activeDownloadsCount > 0 || !viewModel.activeTab.detectedMedia.isEmpty {
+                    Text("\(downloadManager.activeDownloadsCount > 0 ? downloadManager.activeDownloadsCount : viewModel.activeTab.detectedMedia.count)")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 4)

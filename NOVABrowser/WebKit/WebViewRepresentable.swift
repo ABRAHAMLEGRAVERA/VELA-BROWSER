@@ -418,6 +418,24 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return
         }
 
+        if message.name == "novaMedia",
+           let body = message.body as? [String: Any],
+           let rawItems = body["items"] as? [[String: Any]] {
+            var parsed: [DetectedMedia] = []
+            for entry in rawItems.prefix(16) {
+                guard let url = entry["url"] as? String, url.count < 2048,
+                      let kindRaw = entry["kind"] as? String,
+                      let kind = DetectedMedia.Kind(rawValue: kindRaw) else { continue }
+                let label = (entry["label"] as? String) ?? ""
+                parsed.append(DetectedMedia(urlString: url, kind: kind, label: String(label.prefix(90))))
+            }
+            let snapshot = parsed
+            Task { @MainActor in
+                self.viewModel?.handleDetectedMedia(tabID: currentTabID, items: snapshot)
+            }
+            return
+        }
+
         if message.name == "novaBlobDownload",
            let body = message.body as? [String: Any] {
             Task { @MainActor in

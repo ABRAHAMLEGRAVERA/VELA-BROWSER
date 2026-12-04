@@ -251,7 +251,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleAppWillResignActive() {
-        persistTabsSnapshot()
+        persistTabsSnapshot(immediately: true)
         flushPendingSettings()
         if activeTab.hasVideoOnPage {
             webViewPool.runtime(for: activeTabID)?.webView.evaluateJavaScript(
@@ -270,7 +270,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleAppDidEnterBackground() {
-        persistTabsSnapshot()
+        persistTabsSnapshot(immediately: true)
         flushPendingSettings()
         webViewPool.persistInteractionStatesOfLiveTabs(tabs)
         downloadManager.prepareForBackgroundExecution()
@@ -585,18 +585,11 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    /// Home always returns to the browser's own start page (a custom home URL only applies to new tabs).
     func goHome() {
         isEditingAddressBar = false
-        switch settings.homePageMode {
-        case .novaStart:
-            goToStartPageInActiveTab()
-        case .customURL:
-            if let url = URLResolver.resolveInput(settings.customHomeURLString, searchEngine: settings.searchEngine) {
-                navigate(to: url, in: activeTabID)
-            } else {
-                goToStartPageInActiveTab()
-            }
-        }
+        guard !activeTab.isStartPage else { return }
+        goToStartPageInActiveTab()
     }
 
     private func goToStartPageInActiveTab() {
@@ -618,6 +611,7 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].hasCommittedPage = false
         tabs[idx].hasVideoOnPage = false
         tabs[idx].detectedVideoURLString = nil
+        if !tabs[idx].detectedMedia.isEmpty { tabs[idx].detectedMedia = [] }
         tabs[idx].isPageTranslated = false
         tabs[idx].translatedLanguageName = nil
         tabs[idx].isTranslating = false
@@ -882,6 +876,50 @@ final class BrowserViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - Media capture
+
+    /// Merges what the page reports with what was already found (the page re-sends its whole list).
+    func handleDetectedMedia(tabID: UUID, items: [DetectedMedia]) {
+        guard let idx = liveTabIndex(tabID), !items.isEmpty else { return }
+        var merged = tabs[idx].detectedMedia
+        var known = Set(merged.map { $0.urlString })
+        var changed = false
+        for item in items where !known.contains(item.urlString) {
+            merged.append(item)
+            known.insert(item.urlString)
+            changed = true
+        }
+        guard changed else { return }
+        if merged.count > 20 { merged.removeFirst(merged.count - 20) }
+        tabs[idx].detectedMedia = merged
+    }
+
+    func downloadDetectedMedia(_ media: DetectedMedia) {
+        guard let url = URL(string: media.urlString) else { return }
+        let host = URLResolver.normalizeDomainString(activeTab.currentHost ?? "video")
+        let baseName = media.label.isEmpty ? host : media.label
+        switch media.kind {
+        case .video, .audio:
+            var name = baseName
+            let ext = media.fileExtensionHint
+            if !ext.isEmpty && !name.lowercased().hasSuffix("." + ext) { name += "." + ext }
+            downloadManager.startDirectDownload(
+                url: url,
+                suggestedFilename: name,
+                referer: activeTab.urlString,
+                incognito: activeTab.isIncognito
+            )
+        case .hls:
+            downloadManager.startHLSDownload(
+                playlistURL: url,
+                suggestedFilename: baseName,
+                referer: activeTab.urlString,
+                incognito: activeTab.isIncognito
+            )
+        }
+        showToast("Descarga iniciada")
     }
 
     func downloadDetectedVideo() {
@@ -1683,9 +1721,19 @@ final class BrowserViewModel: ObservableObject {
         store.saveSettings(settings)
     }
 
+    /// Index of a tab that still owns a live WebView. Events queued by a WebView that was just torn down
+    /// (for example when going Home) must not resurrect the old page.
+    private func liveTabIndex(_ tabID: UUID?) -> Int? {
+        guard let tabID = tabID,
+              let idx = tabs.firstIndex(where: { $0.id == tabID }),
+              webViewPool.runtime(for: tabID) != nil else { return nil }
+        return idx
+    }
+
     func handleWebViewTitleChange(tabID: UUID?, title: String?) {
-        guard let tabID = tabID, let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        if let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+        guard let idx = liveTabIndex(tabID) else { return }
+        if let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty,
+           tabs[idx].title != clean {
             tabs[idx].title = clean
         }
     }
@@ -1696,11 +1744,11 @@ final class BrowserViewModel: ObservableObject {
         canGoBack: Bool? = nil,
         canGoForward: Bool? = nil
     ) {
-        guard let tabID = tabID, let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        if let canGoBack = canGoBack {
+        guard let tabID = tabID, let idx = liveTabIndex(tabID) else { return }
+        if let canGoBack = canGoBack, tabs[idx].canGoBack != canGoBack {
             tabs[idx].canGoBack = canGoBack
         }
-        if let canGoForward = canGoForward {
+        if let canGoForward = canGoForward, tabs[idx].canGoForward != canGoForward {
             tabs[idx].canGoForward = canGoForward
         }
         guard let url = url else { return }
@@ -1726,6 +1774,7 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    private var persistTabsTask: Task<Void, Never>?
     private var spaHistoryTasks: [UUID: Task<Void, Never>] = [:]
     private var lastViewportWasNarrow: Bool?
 
@@ -1766,26 +1815,31 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleWebViewProgress(tabID: UUID?, progress: Double) {
-        guard let tabID = tabID, let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        guard let idx = liveTabIndex(tabID) else { return }
+        // Every write to `tabs` re-renders the whole browser UI: only publish visible steps (5 %).
+        let current = tabs[idx].estimatedProgress
+        guard progress >= 1 || progress == 0 || abs(progress - current) >= 0.05 else { return }
         tabs[idx].estimatedProgress = progress
     }
 
     func handleWebViewLoading(tabID: UUID?, isLoading: Bool) {
-        guard let tabID = tabID, let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        tabs[idx].isLoading = isLoading
-        if !isLoading {
+        guard let idx = liveTabIndex(tabID) else { return }
+        if tabs[idx].isLoading != isLoading {
+            tabs[idx].isLoading = isLoading
+        }
+        if !isLoading && tabs[idx].estimatedProgress != 0 {
             tabs[idx].estimatedProgress = 0
         }
     }
 
     func handleWebViewHistoryFlags(tabID: UUID?, canGoBack: Bool, canGoForward: Bool) {
-        guard let tabID = tabID, let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        tabs[idx].canGoBack = canGoBack
-        tabs[idx].canGoForward = canGoForward
+        guard let idx = liveTabIndex(tabID) else { return }
+        if tabs[idx].canGoBack != canGoBack { tabs[idx].canGoBack = canGoBack }
+        if tabs[idx].canGoForward != canGoForward { tabs[idx].canGoForward = canGoForward }
     }
 
     func handleDidStartNavigation(tabID: UUID) {
-        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        guard let idx = liveTabIndex(tabID) else { return }
         cancelTranslation(for: tabID)
         tabs[idx].errorMessage = nil
         tabs[idx].failedURLString = nil
@@ -1793,6 +1847,7 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].blankPageSuspected = false
         tabs[idx].hasVideoOnPage = false
         tabs[idx].detectedVideoURLString = nil
+        if !tabs[idx].detectedMedia.isEmpty { tabs[idx].detectedMedia = [] }
         tabs[idx].isPageTranslated = false
         tabs[idx].translatedLanguageName = nil
         tabs[idx].isTranslating = false
@@ -1805,7 +1860,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleDidCommitNavigation(tabID: UUID, url: URL?, canGoBack: Bool, canGoForward: Bool) {
-        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        guard let idx = liveTabIndex(tabID) else { return }
         tabs[idx].hasCommittedPage = true
         tabs[idx].blankPageSuspected = false
         tabs[idx].httpFallbackCandidateURLString = nil
@@ -1820,7 +1875,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleDidFinishNavigation(tabID: UUID, url: URL?, title: String?) {
-        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        guard let idx = liveTabIndex(tabID) else { return }
         tabs[idx].isLoading = false
         tabs[idx].estimatedProgress = 0
         tabs[idx].errorMessage = nil
@@ -2097,7 +2152,22 @@ final class BrowserViewModel: ObservableObject {
 
     // MARK: - Persistence & Toast
 
-    func persistTabsSnapshot() {
+    /// Writes the tab list. Coalesced (0.7 s) so single-page apps that change the address constantly
+    /// (ChatGPT, YouTube) do not hit the disk on every change; leaving the app flushes immediately.
+    func persistTabsSnapshot(immediately: Bool = false) {
+        persistTabsTask?.cancel()
+        if immediately {
+            writeTabsSnapshotNow()
+            return
+        }
+        persistTabsTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            self?.writeTabsSnapshotNow()
+        }
+    }
+
+    private func writeTabsSnapshotNow() {
         let persistable = tabs.filter { !$0.isIncognito }
         let safeActiveID = persistable.contains(where: { $0.id == activeTabID })
             ? activeTabID

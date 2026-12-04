@@ -172,8 +172,10 @@ final class WebViewPool {
         userContent.add(weakHandler, name: "novaPageEvent")
         userContent.add(weakHandler, name: "novaBlobDownload")
         userContent.add(weakHandler, name: "novaJSError")
+        userContent.add(weakHandler, name: "novaMedia")
         userContent.addUserScript(Self.makeJSErrorMonitorScript())
         userContent.addUserScript(Self.makeCompatPolyfillScript())
+        userContent.addUserScript(Self.makeMediaCaptureScript())
         if settings.adBlockerEnabled && settings.enableYouTubeScripts {
             userContent.addUserScript(Self.makeYouTubeAdPruneScript())
         }
@@ -274,6 +276,7 @@ final class WebViewPool {
             controller.removeAllUserScripts()
             controller.addUserScript(Self.makeJSErrorMonitorScript())
             controller.addUserScript(Self.makeCompatPolyfillScript())
+            controller.addUserScript(Self.makeMediaCaptureScript())
             if settings.adBlockerEnabled && settings.enableYouTubeScripts {
                 controller.addUserScript(Self.makeYouTubeAdPruneScript())
             }
@@ -509,6 +512,166 @@ final class WebViewPool {
 
     // MARK: - UserScripts
 
+    /// Finds downloadable media on the page without hooking fetch/XHR (no per-request cost):
+    /// DOM sources (video/audio/source/og:video/links) + the browser's own resource timeline.
+    /// Not captured: YouTube and DRM streaming services (signed or protected streams), blob/MSE streams.
+    private static func makeMediaCaptureScript() -> WKUserScript {
+        let js = """
+        (function() {
+            if (window.__novaMediaCapture) return;
+            window.__novaMediaCapture = true;
+            try {
+                var host = (location.hostname || '').toLowerCase();
+                var skipHosts = ['youtube.com', 'youtu.be', 'googlevideo.com', 'youtube-nocookie.com', 'netflix.com',
+                    'primevideo.com', 'disneyplus.com', 'max.com', 'hbomax.com', 'hulu.com', 'spotify.com',
+                    'chatgpt.com', 'openai.com', 'accounts.google.com', 'drive.google.com', 'docs.google.com'];
+                for (var i = 0; i < skipHosts.length; i++) {
+                    if (host === skipHosts[i] || host.endsWith('.' + skipHosts[i])) return;
+                }
+                if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.novaMedia) return;
+
+                var VIDEO_EXT = ['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'flv', '3gp'];
+                var AUDIO_EXT = ['mp3', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'wav', 'flac'];
+                var found = {};
+                var order = [];
+                var dirty = false;
+                var timer = null;
+
+                function extOf(url) {
+                    try {
+                        var path = new URL(url, location.href).pathname.toLowerCase();
+                        var dot = path.lastIndexOf('.');
+                        if (dot < 0) return '';
+                        return path.substring(dot + 1);
+                    } catch (e) { return ''; }
+                }
+
+                function kindOf(url, hint) {
+                    var e = extOf(url);
+                    if (e === 'm3u8') return 'hls';
+                    if (VIDEO_EXT.indexOf(e) !== -1) return 'video';
+                    if (AUDIO_EXT.indexOf(e) !== -1) return 'audio';
+                    if (hint === 'video' || hint === 'audio') return hint;
+                    return null;
+                }
+
+                function labelFor(url) {
+                    var t = (document.title || '').replace(/\\s+/g, ' ').trim();
+                    var name = '';
+                    try {
+                        var p = new URL(url, location.href).pathname;
+                        name = decodeURIComponent(p.substring(p.lastIndexOf('/') + 1));
+                    } catch (e) {}
+                    if (t && t.length > 3) return t.substring(0, 80);
+                    return name || host;
+                }
+
+                function add(rawUrl, hint) {
+                    try {
+                        if (!rawUrl || typeof rawUrl !== 'string') return;
+                        var abs = new URL(rawUrl, location.href).href;
+                        if (abs.indexOf('http') !== 0) return;
+                        if (found[abs]) return;
+                        var kind = kindOf(abs, hint);
+                        if (!kind) return;
+                        if (abs.indexOf('/segment') !== -1 && kind !== 'hls') {
+                            // individual fragments are not useful downloads
+                            var e0 = extOf(abs);
+                            if (e0 === 'ts' || e0 === 'm4s') return;
+                        }
+                        found[abs] = true;
+                        order.push({ url: abs, kind: kind, label: labelFor(abs) });
+                        if (order.length > 16) { var drop = order.shift(); delete found[drop.url]; }
+                        dirty = true;
+                        schedule();
+                    } catch (e) {}
+                }
+
+                function scanDOM() {
+                    try {
+                        var els = document.querySelectorAll('video, audio, video source, audio source');
+                        for (var i = 0; i < els.length && i < 24; i++) {
+                            var el = els[i];
+                            var hint = (el.tagName === 'AUDIO' || (el.parentNode && el.parentNode.tagName === 'AUDIO')) ? 'audio' : 'video';
+                            if (el.currentSrc) add(el.currentSrc, hint);
+                            if (el.src) add(el.src, hint);
+                        }
+                        var metas = document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[property="og:audio"]');
+                        for (var m = 0; m < metas.length; m++) add(metas[m].getAttribute('content'), 'video');
+                        var links = document.querySelectorAll('a[href]');
+                        for (var l = 0; l < links.length && l < 400; l++) {
+                            var href = links[l].getAttribute('href') || '';
+                            if (href.length > 4 && kindOf(href, null)) add(href, null);
+                        }
+                    } catch (e) {}
+                }
+
+                function scanTimeline() {
+                    try {
+                        var entries = performance.getEntriesByType('resource');
+                        for (var i = Math.max(0, entries.length - 400); i < entries.length; i++) {
+                            var en = entries[i];
+                            var hint = (en.initiatorType === 'video' || en.initiatorType === 'audio') ? en.initiatorType : null;
+                            if (hint || kindOf(en.name, null)) add(en.name, hint);
+                        }
+                    } catch (e) {}
+                }
+
+                function flush() {
+                    timer = null;
+                    if (!dirty) return;
+                    dirty = false;
+                    try {
+                        window.webkit.messageHandlers.novaMedia.postMessage({
+                            page: location.href,
+                            items: order.map(function(o) { return { url: o.url, kind: o.kind, label: o.label }; })
+                        });
+                    } catch (e) {}
+                }
+
+                function schedule() {
+                    if (timer) return;
+                    timer = setTimeout(flush, 700);
+                }
+
+                if (typeof PerformanceObserver === 'function') {
+                    try {
+                        var po = new PerformanceObserver(function(list) {
+                            var es = list.getEntries();
+                            for (var i = 0; i < es.length; i++) {
+                                var en = es[i];
+                                var hint = (en.initiatorType === 'video' || en.initiatorType === 'audio') ? en.initiatorType : null;
+                                if (hint || kindOf(en.name, null)) add(en.name, hint);
+                            }
+                        });
+                        po.observe({ type: 'resource', buffered: false });
+                    } catch (e) {}
+                }
+
+                document.addEventListener('loadedmetadata', function(ev) {
+                    try {
+                        var t = ev.target;
+                        if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                            var hint = t.tagName === 'AUDIO' ? 'audio' : 'video';
+                            if (t.currentSrc) add(t.currentSrc, hint);
+                        }
+                    } catch (e) {}
+                }, true);
+
+                function initialScan() { scanDOM(); scanTimeline(); }
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', initialScan, { once: true });
+                } else {
+                    initialScan();
+                }
+                setTimeout(initialScan, 2500);
+                setTimeout(initialScan, 7000);
+            } catch (e) {}
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+    }
+
     /// Adds ONLY APIs that iPadOS 15 WebKit lacks, and only when they are really missing (feature-detected).
     /// Modern web apps (ChatGPT, Google, Next.js sites) throw on these and show their own error screen.
     /// Nothing here pretends a capability exists that it cannot honour: Notification reports "denied".
@@ -563,17 +726,8 @@ final class WebViewPool {
                     def(URL, 'canParse', function(u, b) { try { new URL(u, b); return true; } catch (e) { return false; } });
                 }
             } catch (e) {}
-            try {
-                if (typeof window.requestIdleCallback === 'undefined') {
-                    window.requestIdleCallback = function(cb, opts) {
-                        var start = Date.now();
-                        return setTimeout(function() {
-                            cb({ didTimeout: false, timeRemaining: function() { return Math.max(0, 50 - (Date.now() - start)); } });
-                        }, 1);
-                    };
-                    window.cancelIdleCallback = function(id) { clearTimeout(id); };
-                }
-            } catch (e) {}
+            // requestIdleCallback is intentionally NOT polyfilled: a fake one reports 50 ms of idle time on every call,
+            // which makes apps schedule big chunks of work while the user is typing. Apps feature-detect it already.
             try {
                 // WKWebView has no Notification API. Web apps that read Notification.permission without a guard crash.
                 if (typeof window.Notification === 'undefined') {
@@ -651,8 +805,7 @@ final class WebViewPool {
                         var p = origFetch.apply(this, arguments);
                         var url = '';
                         try { url = (typeof input === 'string') ? input : ((input && input.url) || ''); } catch (e) {}
-                        if (url.indexOf('/youtubei/v1/player') === -1 && url.indexOf('/youtubei/v1/next') === -1
-                            && url.indexOf('/youtubei/v1/reel/reel_item_watch') === -1 && url.indexOf('/youtubei/v1/get_watch') === -1) {
+                        if (url.indexOf('/youtubei/v1/player') === -1 && url.indexOf('/youtubei/v1/reel/reel_item_watch') === -1) {
                             return p;
                         }
                         return p.then(function(res) {

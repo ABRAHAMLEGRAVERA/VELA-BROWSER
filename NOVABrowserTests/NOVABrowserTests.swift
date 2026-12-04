@@ -296,6 +296,8 @@ final class NOVABrowserTests: XCTestCase {
 
         // SPA URL change resets stale translation/error flags and syncs history flags
         vm.navigate(to: URL(string: "https://www.youtube.com/watch?v=1")!, in: activeAfterPlus)
+        // Events are only accepted from tabs that own a live WebView.
+        _ = vm.ensureRuntime(for: vm.activeTab)
         vm.handleWebViewURLChange(
             tabID: activeAfterPlus,
             url: URL(string: "https://www.youtube.com/watch?v=2")!,
@@ -630,5 +632,62 @@ final class NOVABrowserTests: XCTestCase {
         vm.closeTabs(Set([t3]))
         XCTAssertEqual(vm.tabs.count, 1)
         XCTAssertTrue(vm.activeTab.isStartPage)
+    }
+
+    func testHLSPlaylistParsing() {
+        let base = URL(string: "https://cdn.example.com/video/master.m3u8")!
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+        low/index.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+        high/index.m3u8
+        """
+        let parsedMaster = HLSFetcher.parse(master, base: base)
+        XCTAssertEqual(parsedMaster.variants.count, 2)
+        XCTAssertEqual(parsedMaster.variants.max(by: { $0.bandwidth < $1.bandwidth })?.url.absoluteString,
+                       "https://cdn.example.com/video/high/index.m3u8")
+
+        let media = """
+        #EXTM3U
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:4.0,
+        seg0.m4s
+        #EXTINF:4.0,
+        seg1.m4s
+        #EXT-X-ENDLIST
+        """
+        let parsedMedia = HLSFetcher.parse(media, base: URL(string: "https://cdn.example.com/video/high/index.m3u8")!)
+        XCTAssertEqual(parsedMedia.segments.count, 2)
+        XCTAssertEqual(parsedMedia.initSegment?.absoluteString, "https://cdn.example.com/video/high/init.mp4")
+        XCTAssertTrue(parsedMedia.isEnded)
+        XCTAssertFalse(parsedMedia.isEncrypted)
+
+        let encrypted = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST"
+        XCTAssertTrue(HLSFetcher.parse(encrypted, base: base).isEncrypted)
+    }
+
+    func testDomainBlockRulesAreThirdPartyAndSkipLoginHosts() {
+        let rules = FilterListParser.domainBlockRules(for: ["adnxs.com", "accounts.google.com", "ads.example.net"])
+        XCTAssertEqual(rules.count, 2)
+        XCTAssertTrue(rules.allSatisfy { $0.trigger.loadType == ["third-party"] && $0.action.type == "block" })
+        XCTAssertFalse(rules.contains { $0.trigger.urlFilter.contains("accounts") })
+    }
+
+    func testMediaCaptureMergesWithoutDuplicates() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = PersistenceStore(directory: tempDir)
+        let diagLogger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: diagLogger)
+        let tabID = vm.activeTabID
+        vm.navigate(to: URL(string: "https://example.com")!, in: tabID)
+        _ = vm.ensureRuntime(for: vm.activeTab)
+
+        let a = DetectedMedia(urlString: "https://cdn.example.com/a.mp4", kind: .video, label: "A")
+        let b = DetectedMedia(urlString: "https://cdn.example.com/b.m3u8", kind: .hls, label: "B")
+        vm.handleDetectedMedia(tabID: tabID, items: [a])
+        vm.handleDetectedMedia(tabID: tabID, items: [a, b])
+        XCTAssertEqual(vm.activeTab.detectedMedia.count, 2)
     }
 }

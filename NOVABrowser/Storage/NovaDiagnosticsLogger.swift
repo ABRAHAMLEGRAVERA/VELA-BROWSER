@@ -76,6 +76,7 @@ final class NovaDiagnosticsLogger: NSObject, MXMetricManagerSubscriber, @uncheck
 
     private let lock = NSLock()
     private let diskQueue = DispatchQueue(label: "com.novabrowser.diagnostics", qos: .utility)
+    private var breadcrumbFlushPending = false
     private let directory: URL
     private let registerMetricKit: Bool
 
@@ -237,16 +238,37 @@ final class NovaDiagnosticsLogger: NSObject, MXMetricManagerSubscriber, @uncheck
         if breadcrumbs.count > Self.maxBreadcrumbs {
             breadcrumbs.removeFirst(breadcrumbs.count - Self.maxBreadcrumbs)
         }
-        let logText = formatBreadcrumbsLogLocked()
         lock.unlock()
 
         let targetURL = breadcrumbsFileURL
         if synchronousDiskWrite {
+            lock.lock()
+            let logText = formatBreadcrumbsLogLocked()
+            lock.unlock()
             try? Data(logText.utf8).write(to: targetURL, options: .atomic)
         } else {
-            diskQueue.async {
-                try? Data(logText.utf8).write(to: targetURL, options: .atomic)
-            }
+            scheduleBreadcrumbFlush(to: targetURL)
+        }
+    }
+
+    /// Formatting and writing 200 events on every navigation event was wasteful; coalesce into one write
+    /// every 1.5 s, off the main thread.
+    private func scheduleBreadcrumbFlush(to targetURL: URL) {
+        lock.lock()
+        if breadcrumbFlushPending {
+            lock.unlock()
+            return
+        }
+        breadcrumbFlushPending = true
+        lock.unlock()
+
+        diskQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.breadcrumbFlushPending = false
+            let logText = self.formatBreadcrumbsLogLocked()
+            self.lock.unlock()
+            try? Data(logText.utf8).write(to: targetURL, options: .atomic)
         }
     }
 

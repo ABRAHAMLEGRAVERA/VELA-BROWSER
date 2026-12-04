@@ -480,6 +480,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var requestHeadersByDownloadID: [UUID: [String: String]] = [:]
     private var singleSpeedTrackers: [UUID: (time: CFAbsoluteTime, bytes: Int64)] = [:]
     private var probeTasks: [UUID: Task<Void, Never>] = [:]
+    fileprivate var hlsTasks: [UUID: Task<Void, Never>] = [:]
     private var blobWriters: [String: BlobStreamWriter] = [:]
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
@@ -1153,6 +1154,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancelDownload(id: UUID) {
+        hlsTasks.removeValue(forKey: id)?.cancel()
         probeTasks[id]?.cancel()
         probeTasks.removeValue(forKey: id)
         requestHeadersByDownloadID.removeValue(forKey: id)
@@ -1316,7 +1318,7 @@ final class DownloadManager: NSObject, ObservableObject {
         loaded = loaded.compactMap { item in
             var copy = item
             if copy.state == .downloading {
-                if copy.sourceURLString.hasPrefix("blob:") {
+                if copy.sourceURLString.hasPrefix("blob:") || copy.sourceURLString.hasPrefix("hls:") {
                     copy.state = .cancelled
                 } else {
                     // Preserve as paused until reconnectBackgroundTasks() confirms if URLSession background task is still running
@@ -1537,5 +1539,267 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 handler()
             }
         }
+    }
+}
+
+
+// MARK: - HLS capture (unencrypted playlists)
+
+enum HLSDownloadOutcome: Sendable {
+    case success(fileExtension: String, bytes: Int64)
+    case cancelled
+    case failed(String)
+}
+
+/// Downloads an HLS (m3u8) stream by fetching its segments and concatenating them.
+/// Supported: VOD playlists without encryption (MPEG-TS -> .ts, fragmented MP4 -> .mp4).
+/// Not supported (reported clearly): encrypted/DRM streams and live streams.
+enum HLSFetcher {
+    struct Playlist {
+        var segments: [URL] = []
+        var initSegment: URL?
+        var isEncrypted = false
+        var isEnded = false
+        var variants: [(bandwidth: Int, url: URL)] = []
+    }
+
+    private static func makeRequest(_ url: URL, headers: [String: String], userAgent: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        return request
+    }
+
+    private static func fetch(_ url: URL, headers: [String: String], userAgent: String, retries: Int = 2) async throws -> Data {
+        var lastError: Error = URLError(.unknown)
+        for _ in 0...retries {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await URLSession.shared.data(for: makeRequest(url, headers: headers, userAgent: userAgent))
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    lastError = URLError(.badServerResponse)
+                    continue
+                }
+                return data
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    static func attribute(_ name: String, in line: String) -> String? {
+        guard let range = line.range(of: name + "=") else { return nil }
+        let rest = line[range.upperBound...]
+        if rest.hasPrefix("\"") {
+            let inner = rest.dropFirst()
+            return inner.split(separator: "\"", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)
+        }
+        return rest.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)
+    }
+
+    static func parse(_ text: String, base: URL) -> Playlist {
+        var playlist = Playlist()
+        var pendingBandwidth: Int?
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-STREAM-INF") {
+                pendingBandwidth = attribute("BANDWIDTH", in: line).flatMap { Int($0) } ?? 0
+                continue
+            }
+            if line.hasPrefix("#EXT-X-KEY") {
+                let method = attribute("METHOD", in: line) ?? "NONE"
+                if method != "NONE" { playlist.isEncrypted = true }
+                continue
+            }
+            if line.hasPrefix("#EXT-X-MAP") {
+                if let uri = attribute("URI", in: line), let mapURL = URL(string: uri, relativeTo: base)?.absoluteURL {
+                    playlist.initSegment = mapURL
+                }
+                continue
+            }
+            if line.hasPrefix("#EXT-X-ENDLIST") {
+                playlist.isEnded = true
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            guard let resolved = URL(string: line, relativeTo: base)?.absoluteURL else { continue }
+            if let bandwidth = pendingBandwidth {
+                playlist.variants.append((bandwidth: bandwidth, url: resolved))
+                pendingBandwidth = nil
+            } else {
+                playlist.segments.append(resolved)
+            }
+        }
+        return playlist
+    }
+
+    static func download(
+        playlistURL: URL,
+        headers: [String: String],
+        userAgent: String,
+        tempURL: URL,
+        progress: @escaping @Sendable (Int, Int, Int64) -> Void
+    ) async -> HLSDownloadOutcome {
+        var inflight: [Int: Task<Data, Error>] = [:]
+        defer {
+            for task in inflight.values { task.cancel() }
+        }
+
+        do {
+            var mediaURL = playlistURL
+            var text = String(decoding: try await fetch(mediaURL, headers: headers, userAgent: userAgent), as: UTF8.self)
+            var playlist = parse(text, base: mediaURL)
+
+            if !playlist.variants.isEmpty {
+                guard let best = playlist.variants.max(by: { $0.bandwidth < $1.bandwidth }) else {
+                    return .failed("La lista de calidades está vacía")
+                }
+                mediaURL = best.url
+                text = String(decoding: try await fetch(mediaURL, headers: headers, userAgent: userAgent), as: UTF8.self)
+                playlist = parse(text, base: mediaURL)
+            }
+
+            if playlist.isEncrypted { return .failed("Vídeo cifrado: no se puede descargar") }
+            if !playlist.isEnded { return .failed("Es una emisión en directo: no se puede descargar") }
+            let segments = playlist.segments
+            if segments.isEmpty { return .failed("No se encontraron fragmentos de vídeo") }
+            if segments.count > 8000 { return .failed("El vídeo es demasiado largo para descargarlo aquí") }
+
+            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tempURL)
+            defer { try? handle.close() }
+
+            var total: Int64 = 0
+            if let initURL = playlist.initSegment {
+                let initData = try await fetch(initURL, headers: headers, userAgent: userAgent)
+                try handle.write(contentsOf: initData)
+                total += Int64(initData.count)
+            }
+
+            // Keep a small window of segments downloading ahead while writing them strictly in order.
+            let window = 3
+            var next = 0
+            while next < min(window, segments.count) {
+                let index = next
+                inflight[index] = Task { try await fetch(segments[index], headers: headers, userAgent: userAgent) }
+                next += 1
+            }
+
+            for index in 0..<segments.count {
+                try Task.checkCancellation()
+                guard let task = inflight.removeValue(forKey: index) else {
+                    return .failed("Error interno al descargar los fragmentos")
+                }
+                let data = try await task.value
+                if next < segments.count {
+                    let ahead = next
+                    next += 1
+                    inflight[ahead] = Task { try await fetch(segments[ahead], headers: headers, userAgent: userAgent) }
+                }
+                try handle.write(contentsOf: data)
+                total += Int64(data.count)
+                progress(index + 1, segments.count, total)
+            }
+
+            return .success(fileExtension: playlist.initSegment != nil ? "mp4" : "ts", bytes: total)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            if Task.isCancelled { return .cancelled }
+            return .failed(error.localizedDescription)
+        }
+    }
+}
+
+extension DownloadManager {
+    func startHLSDownload(playlistURL: URL, suggestedFilename: String?, referer: String?, incognito: Bool) {
+        let id = UUID()
+        let rawBase = (suggestedFilename?.isEmpty == false) ? (suggestedFilename ?? "video") : playlistURL.deletingPathExtension().lastPathComponent
+        var baseName = sanitizeFilename(rawBase)
+        if baseName.lowercased().hasSuffix(".m3u8") {
+            baseName = String(baseName.dropLast(5))
+        }
+
+        let item = DownloadItem(
+            id: id,
+            filename: baseName + ".ts",
+            sourceURLString: "hls:" + playlistURL.absoluteString,
+            state: .downloading,
+            supportsResume: false,
+            activeConnections: 1
+        )
+        items.insert(item, at: 0)
+        savePersistedDownloads()
+
+        hlsTasks[id] = Task { [weak self] in
+            guard let self = self else { return }
+            var headers = await PrivacyDataManager.cookieHeaderFields(for: playlistURL, incognito: incognito)
+            if let referer = referer, !referer.isEmpty { headers["Referer"] = referer }
+            let tempURL = self.partsDirectory.appendingPathComponent("hls_\(id.uuidString).part")
+
+            let outcome = await HLSFetcher.download(
+                playlistURL: playlistURL,
+                headers: headers,
+                userAgent: BrowserIdentity.downloadUserAgent,
+                tempURL: tempURL
+            ) { done, total, bytes in
+                Task { @MainActor [weak self] in
+                    self?.updateHLSProgress(id: id, done: done, total: total, bytes: bytes)
+                }
+            }
+            self.finishHLS(id: id, tempURL: tempURL, baseName: baseName, outcome: outcome)
+        }
+    }
+
+    fileprivate func updateHLSProgress(id: UUID, done: Int, total: Int, bytes: Int64) {
+        guard let idx = items.firstIndex(where: { $0.id == id }), items[idx].state == .downloading else { return }
+        items[idx].receivedBytes = bytes
+        items[idx].progress = total > 0 ? min(1, Double(done) / Double(total)) : 0
+        if done > 0 && total > 0 {
+            items[idx].totalBytes = Int64(Double(bytes) / Double(done) * Double(total))
+        }
+        let elapsed = Date().timeIntervalSince(items[idx].createdAt)
+        if elapsed > 0.5 {
+            items[idx].speedBytesPerSecond = Double(bytes) / elapsed
+        }
+    }
+
+    fileprivate func finishHLS(id: UUID, tempURL: URL, baseName: String, outcome: HLSDownloadOutcome) {
+        hlsTasks.removeValue(forKey: id)
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return
+        }
+        switch outcome {
+        case .success(let fileExtension, let bytes):
+            let destination = uniqueDestination(for: baseName + "." + fileExtension)
+            do {
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+                items[idx].filename = destination.lastPathComponent
+                items[idx].localFilename = destination.lastPathComponent
+                items[idx].totalBytes = bytes
+                items[idx].receivedBytes = bytes
+                items[idx].progress = 1
+                items[idx].speedBytesPerSecond = 0
+                items[idx].state = .completed
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                items[idx].state = .failed(error.localizedDescription)
+            }
+        case .cancelled:
+            try? FileManager.default.removeItem(at: tempURL)
+            if items[idx].state == .downloading { items[idx].state = .cancelled }
+        case .failed(let message):
+            try? FileManager.default.removeItem(at: tempURL)
+            items[idx].state = .failed(message)
+        }
+        savePersistedDownloads()
     }
 }

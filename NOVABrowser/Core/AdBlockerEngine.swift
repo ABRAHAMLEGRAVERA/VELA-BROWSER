@@ -291,6 +291,9 @@ final class AdBlockerEngine: ObservableObject {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty && !$0.hasPrefix("#") }
             blockedDomainSet.formUnion(domains)
+            // The same list also becomes real WebKit rules so third-party requests are blocked before they load,
+            // not only when the user navigates to them.
+            baseRules.append(contentsOf: FilterListParser.domainBlockRules(for: domains))
         }
     }
 

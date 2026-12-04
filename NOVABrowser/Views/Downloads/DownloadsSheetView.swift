@@ -11,7 +11,40 @@ struct DownloadsSheetView: View {
     var body: some View {
         NavigationView {
             List {
-                if let videoURLString = viewModel.activeTab.detectedVideoURLString, !videoURLString.isEmpty {
+                if !viewModel.activeTab.detectedMedia.isEmpty {
+                    Section(
+                        header: Text("Vídeos y audio detectados en esta página"),
+                        footer: Text("Streaming HLS: se descarga si no está cifrado ni es en directo (.ts se abre con VLC o Infuse). YouTube y los servicios con DRM no se pueden capturar.")
+                    ) {
+                        ForEach(viewModel.activeTab.detectedMedia) { media in
+                            Button {
+                                viewModel.downloadDetectedMedia(media)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: media.kind == .audio ? "music.note" : "film.fill")
+                                        .font(.system(size: 18))
+                                        .foregroundColor(.blue)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(media.label)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(media.kindTitle + (media.fileExtensionHint.isEmpty ? "" : " · " + media.fileExtensionHint.uppercased()))
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(.blue)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                } else if let videoURLString = viewModel.activeTab.detectedVideoURLString, !videoURLString.isEmpty {
                     Section(header: Text("Vídeo detectado en la página")) {
                         Button {
                             viewModel.downloadDetectedVideo()

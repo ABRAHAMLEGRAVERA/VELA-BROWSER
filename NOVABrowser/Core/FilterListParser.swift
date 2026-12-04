@@ -235,6 +235,35 @@ enum FilterListParser {
         return (data, combined.count)
     }
 
+    /// One third-party `block` rule per ad-network domain from ad_domains.txt. Third-party only, so visiting a site
+    /// that happens to share a name never breaks; login hosts and protected video domains are never generated.
+    static func domainBlockRules(for domains: [String]) -> [ContentBlockerRule] {
+        var rules: [ContentBlockerRule] = []
+        rules.reserveCapacity(domains.count)
+        for raw in domains {
+            let domain = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !domain.isEmpty, !domain.hasPrefix("#"), domain.contains("."),
+                  isValidASCIIHostname(domain),
+                  !BrowserIdentity.isAuthenticationHost(domain),
+                  !isProtectedVideoDomain(domain) else { continue }
+            let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
+            rules.append(
+                ContentBlockerRule(
+                    trigger: ContentBlockerRule.Trigger(
+                        urlFilter: "^https?://([a-z0-9-]+\\.)*" + escaped + "[:/]",
+                        urlFilterIsCaseSensitive: nil,
+                        loadType: ["third-party"],
+                        resourceType: nil,
+                        ifDomain: nil,
+                        unlessDomain: nil
+                    ),
+                    action: ContentBlockerRule.Action(type: "block", selector: nil)
+                )
+            )
+        }
+        return rules
+    }
+
     static func isValidASCIIHostname(_ host: String) -> Bool {
         guard !host.isEmpty, host.contains("."), !host.hasPrefix("."), !host.hasSuffix(".") else {
             return false

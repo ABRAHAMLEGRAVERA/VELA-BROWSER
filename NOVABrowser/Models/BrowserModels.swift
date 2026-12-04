@@ -84,6 +84,34 @@ struct PendingCredentialSave: Equatable {
     let password: String
 }
 
+/// A downloadable media file or stream found while browsing.
+struct DetectedMedia: Identifiable, Equatable {
+    enum Kind: String {
+        case video
+        case audio
+        case hls
+    }
+
+    let urlString: String
+    let kind: Kind
+    let label: String
+
+    var id: String { urlString }
+
+    var fileExtensionHint: String {
+        guard let url = URL(string: urlString) else { return "" }
+        return url.pathExtension.lowercased()
+    }
+
+    var kindTitle: String {
+        switch kind {
+        case .video: return "Vídeo"
+        case .audio: return "Audio"
+        case .hls: return "Streaming HLS"
+        }
+    }
+}
+
 struct BrowserTab: Identifiable, Codable, Equatable {
     let id: UUID
     var title: String
@@ -99,6 +127,8 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var blockedCount: Int
     var hasVideoOnPage: Bool
     var detectedVideoURLString: String?
+    /// Media files / streams found on the current page (runtime only, never persisted).
+    var detectedMedia: [DetectedMedia] = []
     var isPageTranslated: Bool
     var translatedLanguageName: String?
     var isTranslating: Bool

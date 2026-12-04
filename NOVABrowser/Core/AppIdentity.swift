@@ -18,7 +18,7 @@ enum AppIdentity {
            !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return version
         }
-        return "6.0"
+        return "6.1"
     }
 
     static var buildNumber: String {
@@ -26,7 +26,7 @@ enum AppIdentity {
            !build.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return build
         }
-        return "60"
+        return "61"
     }
 
     static var formattedVersion: String {
