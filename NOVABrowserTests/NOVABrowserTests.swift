@@ -674,6 +674,7 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertFalse(rules.contains { $0.trigger.urlFilter.contains("accounts") })
     }
 
+    @MainActor
     func testMediaCaptureMergesWithoutDuplicates() {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_test_\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
