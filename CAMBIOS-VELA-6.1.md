@@ -28,3 +28,11 @@ Base: VELA-6.0-FIXED3. **Sin compilar ni probar en iPad** (entorno sin Xcode). V
 ## Pendiente de prueba en el iPad
 - Capturador en webs reales y HLS largo. Descargas HLS no se pueden pausar ni reanudar tras cerrar la app.
 - Si ChatGPT sigue lento, usar "Copiar diagnóstico de página".
+
+
+## Corrección de pruebas — 5 de diciembre de 2026
+
+- Corregido `testViewModelSnapshotExcludesIncognitoAndSupportsTabsWorkflowAndReordering`.
+- La prueba consultaba el archivo de persistencia inmediatamente después de llamar a `persistTabsSnapshot()` aunque ese método aplica una demora de 0,7 segundos.
+- La prueba ahora solicita `persistTabsSnapshot(immediately: true)`, que fuerza la escritura antes de leer el snapshot.
+- No se modifica el comportamiento de producción ni se elimina la persistencia diferida; únicamente se hace determinista la prueba que necesita leer el resultado inmediatamente.

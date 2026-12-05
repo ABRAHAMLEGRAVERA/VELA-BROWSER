@@ -245,7 +245,9 @@ final class NOVABrowserTests: XCTestCase {
 
         vm.createNewTab(url: URL(string: "https://duckduckgo.com"), isIncognito: true, select: true)
 
-        vm.persistTabsSnapshot()
+        // Flush synchronously: this test reads the snapshot immediately and should not
+        // depend on the production 0.7-second persistence debounce.
+        vm.persistTabsSnapshot(immediately: true)
         let saved = store.loadTabsSnapshot()
         XCTAssertEqual(saved?.tabs.count, 2)
         XCTAssertFalse(saved?.tabs.contains(where: { $0.isIncognito }) == true)
